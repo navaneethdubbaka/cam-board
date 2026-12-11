@@ -177,8 +177,8 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   }
   function cameraCaptureStats() {
     const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-    const latest = db.prepare("SELECT created_at FROM scan_jobs WHERE source='camera' ORDER BY created_at DESC LIMIT 1").get() as any;
-    const today = db.prepare("SELECT count(*) AS count FROM scan_jobs WHERE source='camera' AND created_at>=?").get(dayStart.toISOString()) as any;
+    const latest = db.prepare("SELECT created_at FROM (SELECT created_at FROM scan_jobs WHERE source='camera' UNION ALL SELECT created_at FROM calibration_frames WHERE source='camera') ORDER BY created_at DESC LIMIT 1").get() as any;
+    const today = db.prepare("SELECT count(*) AS count FROM (SELECT created_at FROM scan_jobs WHERE source='camera' AND created_at>=? UNION ALL SELECT created_at FROM calibration_frames WHERE source='camera' AND created_at>=?)").get(dayStart.toISOString(), dayStart.toISOString()) as any;
     return { lastCaptureAt: latest?.created_at || null, capturesToday: Number(today?.count || 0) };
   }
   async function cameraStatus() {
@@ -494,24 +494,28 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     }),
   );
   const progress = new Map<string, string>();
-  async function preprocess(scanId: string, filePath: string) {
+  async function preprocess(scanId: string, filePath: string, quad: { x: number; y: number }[] | null) {
     const processedPath = path.join(uploadsDir, `${scanId}.processed.png`);
+    const transformedPath = path.join(uploadsDir, `${scanId}.transformed.jpg`);
     try {
+      const args = [preprocessWorker, filePath, processedPath, "--transformed", transformedPath];
+      if (quad) args.push("--quad", JSON.stringify(quad));
       const { stdout } = await execFileAsync(
         process.env.PYTHON_BIN || "python3",
-        [preprocessWorker, filePath, processedPath],
+        args,
         { encoding: "utf8", maxBuffer: 1024 * 1024 },
       );
       const result = JSON.parse(String(stdout).trim());
       if (
         typeof result?.score !== "number" ||
         !Array.isArray(result.issues) ||
-        !fs.existsSync(processedPath)
+        !fs.existsSync(processedPath) || !fs.existsSync(transformedPath)
       )
         throw new Error("worker returned incomplete preprocessing output");
-      const quality = { ...result, issues: result.issues.map(String) };
+      const quality = { ...result, issues: result.issues.map(String), calibration: quad ? "saved quad perspective-transformed before preprocessing and vision" : "no calibration saved; full frame used" };
       return {
         processedPath,
+        transformedPath,
         quality,
         good: quality.score >= 0.7 && quality.issues.length === 0 ? 1 : 0,
       };
@@ -519,9 +523,11 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       const detail = error instanceof Error ? error.message : String(error);
       return {
         processedPath: null,
+        transformedPath: null,
         quality: {
           score: 0,
           issues: [`OpenCV preprocessing failed; original retained: ${detail}`],
+          calibration: quad ? "saved quad could not be transformed; original frame retained" : "no calibration saved; full frame used",
         },
         good: 0,
       };
@@ -531,6 +537,9 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     // Capture time belongs to the scan job. It is deliberately read once rather than
     // taking a fresh server "now" while the vision provider is responding.
     const captureAt = (db.prepare("SELECT created_at FROM scan_jobs WHERE id=?").get(scanId) as any)?.created_at || now();
+    const source = (db.prepare("SELECT source FROM scan_jobs WHERE id=?").get(scanId) as any)?.source;
+    const savedCalibration = source === "camera" ? db.prepare("SELECT quad FROM camera_calibration WHERE id='default'").get() as any : null;
+    const quad = savedCalibration ? JSON.parse(savedCalibration.quad) as { x: number; y: number }[] : null;
     const timezone = (db.prepare("SELECT timezone FROM automation_schedule WHERE id='default'").get() as any)?.timezone || "Asia/Kolkata";
     const step = (x: string) => {
       progress.set(scanId, x);
@@ -542,14 +551,17 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     let coercedItems = 0;
     try {
       step("preprocessing");
-      const preprocessing = await preprocess(scanId, filePath);
-      db.prepare("INSERT INTO camera_snapshots VALUES (?,?,?,?,?,?,?)").run(
+      const preprocessing = await preprocess(scanId, filePath, quad);
+      db.prepare("INSERT INTO camera_snapshots (id,scan_id,path,transformed_path,processed_path,quality,good,calibration_applied,calibration_quad,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(
         id(),
         scanId,
         filePath,
+        preprocessing.transformedPath,
         preprocessing.processedPath,
         JSON.stringify(preprocessing.quality),
         preprocessing.good,
+        quad ? 1 : 0,
+        quad ? JSON.stringify(quad) : null,
         now(),
       );
       step("analysing");
@@ -563,7 +575,8 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
         progress.set(scanId, "done");
         return;
       }
-      const image = fs.readFileSync(filePath).toString("base64");
+      // Vision deliberately receives the rectified frame, never the raw skewed photo.
+      const image = fs.readFileSync(preprocessing.transformedPath || filePath).toString("base64");
       const prompt = `Return JSON only. The top-level object MUST include detected_items as an array. Use this shape: {scan_id,image_quality:{score,issues},detected_items:[{original_text,normalized_title,description,item_type,explicit_date_time,due,estimated_duration_minutes,priority,completed,confidence,bbox,ambiguities,suggested_actions}]}. scan_id=${scanId}
 
 item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown. Headings, titles, separators, arrows and group labels MUST be note. Anything already done or crossed out MUST still be task with completed: true. Extract every written temporal expression separately from normalized_title: normalized_title must contain only the clean actionable title, while explicit_date_time contains the exact raw temporal phrase (for example "Friday 4pm", "by 20th", "tomorrow", "daily 9:30am"). For deadline wording beginning with "by", also put the raw phrase in due. Do not normalize, calculate, or convert dates/times to ISO. Do not invent a date or time: use null when no temporal words are written. A line marked MEETING is a calendar_event; daily/every day remains in explicit_date_time.`;
@@ -859,6 +872,54 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       captureLock.release();
     }
   }
+  async function captureCalibrationFrame(deviceId: string, settings: CaptureSettings) {
+    const frameId = id();
+    const destination = path.join(uploadsDir, `calibration-${frameId}.jpg`);
+    try {
+      for (let attempt = 0; attempt <= settings.captureRetries; attempt++) {
+        const workDir = path.join(uploadsDir, `.calibration-${frameId}-${attempt}`);
+        try {
+          const stream = await adapter.startStream(deviceId, settings.maxStreamDurationSeconds);
+          try {
+            const decoded = await decodeCandidates(stream, settings, workDir);
+            fs.copyFileSync(decoded.best.path, destination, fs.constants.COPYFILE_EXCL);
+            break;
+          } finally {
+            await adapter.stopStream();
+          }
+        } catch (error) {
+          await adapter.stopStream().catch(() => undefined);
+          if (attempt === settings.captureRetries) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        } finally {
+          fs.rmSync(workDir, { recursive: true, force: true });
+        }
+      }
+      if (!fs.existsSync(destination)) throw new Error("Camera capture finished without a saved frame");
+      db.prepare("INSERT INTO calibration_frames (id,path,source,created_at) VALUES (?,?,?,?)").run(frameId, destination, "camera", now());
+      return { id: frameId, imageUrl: `/api/v1/camera/frame/${frameId}` };
+    } catch (error) {
+      fs.rmSync(destination, { force: true });
+      throw error;
+    } finally {
+      // Battery cameras must never be left streaming, including decoder failures.
+      await adapter.stopStream().catch(() => undefined);
+    }
+  }
+  async function grabCalibrationFrame() {
+    const configured = credentialConfigured("eufy");
+    const selected = (db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any)?.device_id;
+    if (!configured) throw new Error("not_configured");
+    if (!selected) throw new Error("camera_not_selected");
+    if (!captureLock.acquire()) { const error = new Error("capture_in_progress"); (error as Error & { statusCode?: number }).statusCode = 409; throw error; }
+    try {
+      const settings = captureSettings(); enforceCaptureLimits(settings);
+      await ensureSavedCameraConnected(selected);
+      return await captureCalibrationFrame(selected, settings);
+    } finally {
+      captureLock.release();
+    }
+  }
   async function startCameraCapture() {
     const configured = credentialConfigured("eufy");
     const selected = (db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any)?.device_id;
@@ -926,7 +987,8 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         inferred: !!item.temporal_inferred,
         ambiguities: JSON.parse(item.ambiguities || "[]"),
       }));
-      return { ...s, items };
+      const snapshot = db.prepare("SELECT calibration_applied,calibration_quad,quality FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.id) as any;
+      return { ...s, items, calibration: snapshot ? { applied: !!snapshot.calibration_applied, quad: snapshot.calibration_quad ? JSON.parse(snapshot.calibration_quad) : null, quality: JSON.parse(snapshot.quality) } : null };
     },
   );
   app.get(
@@ -972,6 +1034,40 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       const status = message === "not_configured" || message === "camera_not_selected" || message === "selected_camera_not_available" || message === "capture_in_progress" ? 409 : message.startsWith("capture_rate_limited") || message.startsWith("daily_capture_cap") ? 429 : 502;
       return reply.code(status).send({ error: message });
     }
+  });
+  app.post("/api/v1/camera/frame", { preHandler: [auth, csrf] }, async (_req: any, reply) => {
+    try {
+      const frame = await grabCalibrationFrame();
+      audit("camera_calibration_frame", "calibration_frame", frame.id);
+      return reply.code(201).send({ imageUrl: frame.imageUrl });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const status = message === "not_configured" || message === "camera_not_selected" || message === "selected_camera_not_available" || message === "capture_in_progress" ? 409 : message.startsWith("capture_rate_limited") || message.startsWith("daily_capture_cap") ? 429 : 502;
+      return reply.code(status).send({ error: message });
+    }
+  });
+  const imageType = (file: string) => { const ext = path.extname(file).toLowerCase(); return ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg"; };
+  app.get("/api/v1/camera/frame/latest", { preHandler: auth }, async (_req: any, reply) => {
+    const latest = db.prepare(`SELECT id,created_at FROM calibration_frames WHERE source='camera'
+      UNION ALL SELECT cs.scan_id AS id,cs.created_at FROM camera_snapshots cs JOIN scan_jobs sj ON sj.id=cs.scan_id WHERE sj.source='camera'
+      ORDER BY created_at DESC LIMIT 1`).get() as any;
+    if (!latest) return reply.code(404).send({ error: "no saved camera snapshot" });
+    const frame = db.prepare("SELECT id FROM calibration_frames WHERE id=?").get(latest.id) as any;
+    return { imageUrl: frame ? `/api/v1/camera/frame/${latest.id}` : `/api/v1/scans/${latest.id}/snapshot`, capturedAt: latest.created_at };
+  });
+  app.get("/api/v1/camera/frame/:id", { preHandler: auth }, async (req: any, reply) => {
+    const frame = db.prepare("SELECT path FROM calibration_frames WHERE id=?").get(req.params.id) as any;
+    if (!frame || !fs.existsSync(frame.path)) return reply.code(404).send({ error: "calibration frame not found" });
+    return reply.type(imageType(frame.path)).send(fs.createReadStream(frame.path));
+  });
+  app.post("/api/v1/camera/calibration/image", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const file = await req.file();
+    if (!file || !file.mimetype.startsWith("image/")) return reply.code(400).send({ error: "image required" });
+    const frameId = id(); const ext = file.mimetype === "image/png" ? ".png" : file.mimetype === "image/webp" ? ".webp" : ".jpg";
+    const destination = path.join(uploadsDir, `calibration-${frameId}${ext}`);
+    await new Promise<void>((resolve, reject) => { const out = fs.createWriteStream(destination, { mode: 0o600 }); file.file.pipe(out).on("finish", resolve).on("error", reject); });
+    db.prepare("INSERT INTO calibration_frames (id,path,source,created_at) VALUES (?,?,?,?)").run(frameId, destination, "upload", now());
+    return reply.code(201).send({ imageUrl: `/api/v1/camera/frame/${frameId}` });
   });
   app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
   app.get("/api/v1/dashboard", { preHandler: auth }, async () => {
@@ -1134,6 +1230,15 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const ext = path.extname(snapshot.path).toLowerCase();
     return reply.type(ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg").send(fs.createReadStream(snapshot.path));
   });
+  app.get("/api/v1/scans/:id/snapshot/:kind", { preHandler: auth }, async (req: any, reply) => {
+    const snapshot = db.prepare("SELECT path,transformed_path,processed_path,calibration_applied,calibration_quad FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.id) as any;
+    if (!snapshot) return reply.code(404).send({ error: "snapshot not found" });
+    const kind = String(req.params.kind);
+    const file = kind === "original" ? snapshot.path : kind === "transformed" ? snapshot.transformed_path : kind === "processed" ? snapshot.processed_path : null;
+    if (!file || !fs.existsSync(file)) return reply.code(404).send({ error: `${kind} snapshot not found` });
+    const ext = path.extname(file).toLowerCase();
+    return reply.header("X-Cam-Board-Calibration", snapshot.calibration_applied ? "applied" : "full-frame").type(ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg").send(fs.createReadStream(file));
+  });
   app.get("/api/v1/camera/snapshot/:scanId", { preHandler: auth }, async (req: any, reply) => {
     const snapshot = db.prepare("SELECT path FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.scanId) as any;
     if (!snapshot || !fs.existsSync(snapshot.path)) return reply.code(404).send({ error: "snapshot not found" });
@@ -1197,8 +1302,9 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
   app.put("/api/v1/camera/calibration", { preHandler: [auth, csrf] }, async (req: any, reply) => {
     const b = req.body as any;
     if (!Array.isArray(b?.quad) || b.quad.length !== 4 || !b.quad.every((p: any) => Number.isFinite(p?.x) && Number.isFinite(p?.y) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)) return reply.code(400).send({ error: "quad must contain four normalized corner points" });
-    db.prepare("INSERT INTO camera_calibration VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET quad=excluded.quad,settings=excluded.settings,updated_at=excluded.updated_at").run("default", JSON.stringify(b.quad), JSON.stringify(b.settings || {}), now(), now());
-    return { ok: true };
+    const updatedAt = now();
+    db.prepare("INSERT INTO camera_calibration VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET quad=excluded.quad,settings=excluded.settings,updated_at=excluded.updated_at").run("default", JSON.stringify(b.quad), JSON.stringify(b.settings || {}), updatedAt, updatedAt);
+    return { ok: true, calibration: { quad: b.quad, settings: b.settings || {}, updatedAt } };
   });
   app.post("/api/v1/camera/connect", { preHandler: [auth, csrf] }, async (req: any, reply) => {
     const b = req.body as any;
