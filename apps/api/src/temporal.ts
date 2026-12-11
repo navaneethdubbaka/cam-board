@@ -35,6 +35,14 @@ function atZone(parts: Parts, timezone: string): Date {
   }
   return new Date(instant);
 }
+/** UTC bounds of the calendar day containing instant in the configured IANA timezone. */
+export function dayBounds(timezone: string, instant = new Date()): { start: string; end: string } {
+  const local = zonedParts(instant, timezone);
+  const start = atZone({ year: local.year, month: local.month, day: local.day, hour: 0, minute: 0, second: 0 }, timezone);
+  const next = new Date(Date.UTC(local.year, local.month - 1, local.day + 1));
+  const end = atZone({ year: next.getUTCFullYear(), month: next.getUTCMonth() + 1, day: next.getUTCDate(), hour: 0, minute: 0, second: 0 }, timezone);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
 
 function nextDate(parts: Parts, days: number): Parts {
   const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + days));

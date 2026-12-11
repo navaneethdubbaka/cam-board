@@ -24,11 +24,11 @@ import {
   decrypt,
   resolveStoragePaths,
 } from "./lib.js";
-import { DemoUploadAdapter, type CameraAdapter } from "./camera.js";
+import { EufyAdapter, type CameraAdapter } from "./camera.js";
 import { Scheduler } from "./scheduler.js";
 import { taskCreateSchema } from "@cam-board/shared";
 import { parseVisionResult } from "./vision.js";
-import { cleanTitle, resolveTemporal } from "./temporal.js";
+import { cleanTitle, dayBounds, resolveTemporal } from "./temporal.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dataDir = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -43,7 +43,8 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   migrate(db);
   ensureDir(uploadsDir);
   const app = Fastify({ logger: true, trustProxy: false });
-  const adapter = opts.adapter || new DemoUploadAdapter();
+  const savedCamera = db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any;
+  const adapter = opts.adapter || new EufyAdapter(dataDir, savedCamera?.device_id || undefined);
   app.register(cookie);
   app.register(multipart, { limits: { fileSize: 15 * 1024 * 1024, files: 1 } });
   app.register(rateLimit, { global: false });
@@ -161,9 +162,12 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       .run(id(), kind, sealed.ciphertext, sealed.iv, sealed.tag, now(), now());
   }
   async function cameraStatus() {
-    const saved = db.prepare("SELECT status,device_id,last_error FROM camera_connections ORDER BY updated_at DESC LIMIT 1").get() as any;
-    if (saved) return { status: saved.status, detail: saved.last_error || undefined, deviceId: saved.device_id || undefined };
     return adapter.status();
+  }
+  function persistCameraStatus(status: any) {
+    const prior = db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any;
+    db.prepare("INSERT INTO camera_connections VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET adapter=excluded.adapter,status=excluded.status,device_id=excluded.device_id,last_error=excluded.last_error,updated_at=excluded.updated_at")
+      .run("eufy", "eufy", status.status, status.deviceId || prior?.device_id || null, status.lastError || status.detail || null, now(), now());
   }
   app.get("/api/v1/health", async () => ({
     ok: true,
@@ -858,7 +862,10 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     },
   );
   app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
-  app.get("/api/v1/dashboard", { preHandler: auth }, async () => ({
+  app.get("/api/v1/dashboard", { preHandler: auth }, async () => {
+    const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
+    const today = dayBounds(general.timezone || "Asia/Kolkata");
+    return {
     counts: {
       pending: (
         db
@@ -895,11 +902,9 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       .prepare("SELECT * FROM calendar_events WHERE start_at>=? ORDER BY start_at LIMIT 1")
       .get(now()),
     nextScheduledScan: (db.prepare("SELECT next_run_at FROM automation_schedule WHERE id='default'").get() as any)?.next_run_at || null,
-    today: db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL AND completed=0 AND due_at>=? AND due_at<? ORDER BY due_at").all(
-      new Date(new Date().setHours(0, 0, 0, 0)).toISOString(),
-      new Date(new Date().setHours(24, 0, 0, 0)).toISOString(),
-    ).map(taskOut),
-  }));
+    today: db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL AND completed=0 AND due_at>=? AND due_at<? ORDER BY due_at").all(today.start, today.end).map(taskOut),
+  };
+  });
   app.get("/api/v1/calendar/events", { preHandler: auth }, async () => ({
     events: (db.prepare("SELECT * FROM calendar_events").all() as any[]).map((event) => ({ ...event, inferred: !!event.temporal_inferred })),
   }));
@@ -1021,12 +1026,12 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
     const google = setting("google_calendar", { clientId: "", calendarId: "primary" });
-    const camera = db.prepare("SELECT adapter,status,device_id,last_error,updated_at FROM camera_connections ORDER BY updated_at DESC LIMIT 1").get() as any;
+    const camera = await cameraStatus();
     const calibration = db.prepare("SELECT quad,settings,updated_at FROM camera_calibration ORDER BY updated_at DESC LIMIT 1").get() as any;
     const automation = db.prepare("SELECT * FROM automation_schedule WHERE id='default'").get() as any;
     return {
       general, storage, google: { ...google, configured: credentialConfigured("google_calendar") },
-      camera: { ...(camera || { status: "not_configured" }), configured: credentialConfigured("eufy"), encryptionAvailable: encryptionAvailable(), devices: [] },
+      camera: { ...camera, configured: credentialConfigured("eufy"), encryptionAvailable: encryptionAvailable(), devices: await adapter.listDevices() },
       calibration: calibration ? { quad: JSON.parse(calibration.quad), settings: JSON.parse(calibration.settings), updatedAt: calibration.updated_at } : null,
       ai: { configured: credentialConfigured("ai_provider"), encryptionAvailable: encryptionAvailable(), ...setting("ai_provider", { baseUrl: "", model: "" }) },
       automation: automation ? { ...automation, enabled: !!automation.enabled, weekdays: JSON.parse(automation.weekdays || "[]") } : null,
@@ -1035,6 +1040,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
   app.patch("/api/v1/settings/general", { preHandler: [auth, csrf] }, async (req: any, reply) => {
     const b = req.body as any;
     if (!b?.appName || !b?.timezone || !Number.isFinite(Number(b.defaultEventDuration))) return reply.code(400).send({ error: "app name, timezone and default duration are required" });
+    try { new Intl.DateTimeFormat("en-US", { timeZone: String(b.timezone) }).format(); } catch { return reply.code(400).send({ error: "timezone must be a valid IANA timezone, such as Asia/Kolkata" }); }
     const value = { appName: String(b.appName).slice(0, 100), timezone: String(b.timezone), theme: ["light", "dark", "system"].includes(b.theme) ? b.theme : "system", defaultEventDuration: Math.max(5, Math.min(480, Number(b.defaultEventDuration))) };
     saveSetting("general", value);
     audit("update", "settings", "general");
@@ -1077,12 +1083,44 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     if (!b?.email || !b?.password || !b?.countryCode) return reply.code(400).send({ error: "email, password and country code are required" });
     if (!encryptionAvailable()) return reply.code(409).send({ error: "CAM_BOARD_ENCRYPTION_KEY is not configured; credentials will not be stored." });
     storeCredential("eufy", { email: String(b.email), password: String(b.password), countryCode: String(b.countryCode) });
-    db.prepare("INSERT INTO camera_connections VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,last_error=excluded.last_error,updated_at=excluded.updated_at").run("eufy", "eufy", "unsupported", null, "The Eufy client integration is not installed on this server.", now(), now());
-    return reply.code(501).send({ error: "Eufy connection is not available because eufy-security-client is not installed. Credentials were encrypted and saved; no connection was claimed." });
+    const encrypted = db.prepare("SELECT ciphertext,iv,tag FROM encrypted_credentials WHERE kind='eufy'").get() as any;
+    try {
+      // Deliberately decrypt only here, immediately before handing credentials to the in-memory client.
+      const credentials = JSON.parse(decrypt(encrypted));
+      await adapter.connect(credentials);
+      const status = await adapter.status();
+      persistCameraStatus(status);
+      if (status.status === "needs_2fa") return reply.code(202).send({ status: status.status, challengeType: status.challengeType });
+      if (status.status !== "connected") return reply.code(502).send({ error: status.lastError || "Eufy did not establish a connection", status: status.status });
+      return { status: status.status, devices: await adapter.listDevices() };
+    } catch (error) {
+      const status = await adapter.status();
+      persistCameraStatus(status);
+      return reply.code(502).send({ error: status.lastError || (error instanceof Error ? error.message : String(error)), status: status.status });
+    }
   });
   app.post("/api/v1/camera/challenge", { preHandler: [auth, csrf] }, async (req: any, reply) => {
-    if (!String((req.body as any)?.code || "").trim()) return reply.code(400).send({ error: "2FA code is required" });
-    return reply.code(501).send({ error: "2FA is unavailable until the Eufy client integration is installed." });
+    const code = String((req.body as any)?.code || "").trim();
+    if (!code) return reply.code(400).send({ error: "Eufy verification or CAPTCHA answer is required" });
+    if (!adapter.challenge) return reply.code(409).send({ error: "This camera adapter does not support authentication challenges" });
+    try {
+      await adapter.challenge(code);
+      const status = await adapter.status();
+      persistCameraStatus(status);
+      if (status.status === "needs_2fa") return reply.code(202).send({ status: status.status, challengeType: status.challengeType });
+      if (status.status !== "connected") return reply.code(502).send({ error: status.lastError || "Eufy verification failed", status: status.status });
+      return { status: status.status, devices: await adapter.listDevices() };
+    } catch (error) {
+      const status = await adapter.status();
+      persistCameraStatus(status);
+      return reply.code(502).send({ error: status.lastError || (error instanceof Error ? error.message : String(error)), status: status.status });
+    }
+  });
+  app.post("/api/v1/camera/select-device", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const serial = String((req.body as any)?.serial || "").trim();
+    if (!serial) return reply.code(400).send({ error: "camera serial is required" });
+    try { await adapter.selectDevice(serial); persistCameraStatus(await adapter.status()); return { ok: true }; }
+    catch (error) { return reply.code(409).send({ error: error instanceof Error ? error.message : String(error) }); }
   });
   app.delete("/api/v1/camera/connect", { preHandler: [auth, csrf] }, async () => {
     await adapter.disconnect();
