@@ -25,6 +25,7 @@ import {
   resolveStoragePaths,
 } from "./lib.js";
 import { EufyAdapter, type CameraAdapter } from "./camera.js";
+import { CaptureLock, decodeCandidates, defaultCaptureSettings, type CaptureSettings } from "./capture.js";
 import { Scheduler } from "./scheduler.js";
 import { taskCreateSchema } from "@cam-board/shared";
 import { parseVisionResult } from "./vision.js";
@@ -45,6 +46,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   const app = Fastify({ logger: true, trustProxy: false });
   const savedCamera = db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any;
   const adapter = opts.adapter || new EufyAdapter(dataDir, savedCamera?.device_id || undefined);
+  const captureLock = new CaptureLock();
   app.register(cookie);
   app.register(multipart, { limits: { fileSize: 15 * 1024 * 1024, files: 1 } });
   app.register(rateLimit, { global: false });
@@ -161,8 +163,44 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     db.prepare("INSERT INTO encrypted_credentials VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind) DO UPDATE SET ciphertext=excluded.ciphertext,iv=excluded.iv,tag=excluded.tag,updated_at=excluded.updated_at")
       .run(id(), kind, sealed.ciphertext, sealed.iv, sealed.tag, now(), now());
   }
+  function captureSettings(): CaptureSettings {
+    const row = db.prepare("SELECT * FROM automation_schedule WHERE id='default'").get() as any || {};
+    const whole = (value: unknown, fallback: number, min: number, max: number) => Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.floor(Number(value)))) : fallback;
+    return {
+      maxStreamDurationSeconds: whole(row.max_stream_duration_seconds, defaultCaptureSettings.maxStreamDurationSeconds, 3, 60),
+      captureTimeoutSeconds: whole(row.capture_timeout_seconds, defaultCaptureSettings.captureTimeoutSeconds, 3, 60),
+      candidateFrameCount: whole(row.candidate_frame_count, defaultCaptureSettings.candidateFrameCount, 1, 12),
+      captureRetries: whole(row.capture_retries, defaultCaptureSettings.captureRetries, 0, 3),
+      minIntervalSeconds: whole(row.min_capture_interval_seconds, defaultCaptureSettings.minIntervalSeconds, 30, 86400),
+      dailyCap: whole(row.daily_capture_cap, defaultCaptureSettings.dailyCap, 1, 1000),
+    };
+  }
+  function cameraCaptureStats() {
+    const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+    const latest = db.prepare("SELECT created_at FROM scan_jobs WHERE source='camera' ORDER BY created_at DESC LIMIT 1").get() as any;
+    const today = db.prepare("SELECT count(*) AS count FROM scan_jobs WHERE source='camera' AND created_at>=?").get(dayStart.toISOString()) as any;
+    return { lastCaptureAt: latest?.created_at || null, capturesToday: Number(today?.count || 0) };
+  }
   async function cameraStatus() {
-    return adapter.status();
+    const status = await adapter.status(); const stats = cameraCaptureStats();
+    return { ...status, capture_in_progress: captureLock.active, last_capture_at: stats.lastCaptureAt, captures_today: stats.capturesToday };
+  }
+  function enforceCaptureLimits(settings: CaptureSettings) {
+    const stats = cameraCaptureStats();
+    if (stats.capturesToday >= settings.dailyCap) throw new Error(`daily_capture_cap: ${settings.dailyCap} captures per day reached`);
+    if (stats.lastCaptureAt && Date.now() - Date.parse(stats.lastCaptureAt) < settings.minIntervalSeconds * 1000) throw new Error(`capture_rate_limited: wait ${settings.minIntervalSeconds} seconds between captures`);
+  }
+  async function ensureSavedCameraConnected(deviceId: string) {
+    const status = await adapter.status();
+    if (status.status !== "connected") {
+      const encrypted = db.prepare("SELECT ciphertext,iv,tag FROM encrypted_credentials WHERE kind='eufy'").get() as any;
+      if (!encrypted) throw new Error("not_configured");
+      const credentials = JSON.parse(decrypt(encrypted));
+      await adapter.connect(credentials);
+    }
+    const connected = await adapter.status();
+    if (connected.status !== "connected") throw new Error(connected.lastError || "Eufy camera is not connected");
+    if (!(await adapter.listDevices()).some((device) => device.serial === deviceId)) throw new Error("selected_camera_not_available");
   }
   function persistCameraStatus(status: any) {
     const prior = db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any;
@@ -456,7 +494,6 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     }),
   );
   const progress = new Map<string, string>();
-  const captureLock = { busy: false };
   async function preprocess(scanId: string, filePath: string) {
     const processedPath = path.join(uploadsDir, `${scanId}.processed.png`);
     try {
@@ -774,6 +811,70 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       progress.set(scanId, "done");
     }
   }
+  async function captureCameraScan(scanId: string, deviceId: string, settings: CaptureSettings) {
+    const started = Date.now();
+    const logStep = (step: string, extra: Record<string, unknown> = {}) => app.log.info({ scanId, step, elapsed_ms: Date.now() - started, ...extra }, "camera capture step");
+    const destination = path.join(uploadsDir, `${scanId}.jpg`);
+    let captured = false;
+    try {
+      for (let attempt = 0; attempt <= settings.captureRetries; attempt++) {
+        const workDir = path.join(uploadsDir, `.capture-${scanId}-${attempt}`);
+        try {
+          logStep("wake_and_start_p2p", { attempt: attempt + 1 });
+          const stream = await adapter.startStream(deviceId, settings.maxStreamDurationSeconds);
+          logStep("p2p_stream_opened", { attempt: attempt + 1, codec: stream.metadata.videoCodec, width: stream.metadata.videoWidth, height: stream.metadata.videoHeight, fps: stream.metadata.videoFPS });
+          try {
+            const decoded = await decodeCandidates(stream, settings, workDir);
+            logStep("frames_scored", { attempt: attempt + 1, candidates: decoded.all.length, sharpness: Number(decoded.best.sharpness.toFixed(2)), brightness: Number(decoded.best.brightness.toFixed(2)) });
+            fs.copyFileSync(decoded.best.path, destination, fs.constants.COPYFILE_EXCL);
+            captured = true;
+            logStep("snapshot_saved", { attempt: attempt + 1 });
+            break;
+          } finally {
+            await adapter.stopStream();
+            logStep("p2p_stream_stopped", { attempt: attempt + 1 });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await adapter.stopStream().catch(() => undefined);
+          logStep("capture_attempt_failed", { attempt: attempt + 1, error: message });
+          if (attempt === settings.captureRetries) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        } finally {
+          fs.rmSync(workDir, { recursive: true, force: true });
+        }
+      }
+      if (!captured) throw new Error("Camera capture finished without a saved frame");
+      progress.set(scanId, "capturing");
+      void processScan(scanId, destination);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      fs.rmSync(destination, { force: true });
+      db.prepare("UPDATE scan_jobs SET status='failed',error=?,progress='done',finished_at=? WHERE id=?").run(message, now(), scanId);
+      progress.set(scanId, "done");
+      logStep("capture_failed", { error: message });
+    } finally {
+      // The adapter call is idempotent and ensures cleanup after start/decode failures too.
+      await adapter.stopStream().catch(() => undefined);
+      captureLock.release();
+    }
+  }
+  async function startCameraCapture() {
+    const configured = credentialConfigured("eufy");
+    const selected = (db.prepare("SELECT device_id FROM camera_connections WHERE id='eufy'").get() as any)?.device_id;
+    if (!configured) throw new Error("not_configured");
+    if (!selected) throw new Error("camera_not_selected");
+    if (!captureLock.acquire()) { const error = new Error("capture_in_progress"); (error as Error & { statusCode?: number }).statusCode = 409; throw error; }
+    try {
+      const settings = captureSettings(); enforceCaptureLimits(settings);
+      await ensureSavedCameraConnected(selected);
+      const scanId = id();
+      db.prepare("INSERT INTO scan_jobs (id,source,status,progress,started_at,created_at) VALUES (?, 'camera','running','waking',?,?)").run(scanId, now(), now());
+      progress.set(scanId, "waking");
+      void captureCameraScan(scanId, selected, settings);
+      return scanId;
+    } catch (error) { captureLock.release(); throw error; }
+  }
   app.post(
     "/api/v1/scans",
     { preHandler: [auth, csrf] },
@@ -861,6 +962,17 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       req.raw.on("close", () => clearInterval(timer));
     },
   );
+  app.post("/api/v1/camera/capture", { preHandler: [auth, csrf] }, async (_req: any, reply) => {
+    try {
+      const scanId = await startCameraCapture();
+      audit("camera_capture", "scan", scanId);
+      return reply.code(202).send({ scan: { id: scanId, source: "camera", status: "running" } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const status = message === "not_configured" || message === "camera_not_selected" || message === "selected_camera_not_available" || message === "capture_in_progress" ? 409 : message.startsWith("capture_rate_limited") || message.startsWith("daily_capture_cap") ? 429 : 502;
+      return reply.code(status).send({ error: message });
+    }
+  });
   app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
   app.get("/api/v1/dashboard", { preHandler: auth }, async () => {
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
@@ -1022,6 +1134,11 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const ext = path.extname(snapshot.path).toLowerCase();
     return reply.type(ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg").send(fs.createReadStream(snapshot.path));
   });
+  app.get("/api/v1/camera/snapshot/:scanId", { preHandler: auth }, async (req: any, reply) => {
+    const snapshot = db.prepare("SELECT path FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.scanId) as any;
+    if (!snapshot || !fs.existsSync(snapshot.path)) return reply.code(404).send({ error: "snapshot not found" });
+    return reply.type("image/jpeg").send(fs.createReadStream(snapshot.path));
+  });
   app.get("/api/v1/settings", { preHandler: auth }, async () => {
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
@@ -1066,12 +1183,17 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const b = req.body as any;
     const interval = Math.max(5, Math.min(1440, Number(b?.intervalMinutes || 30)));
     const weekdays = Array.isArray(b?.weekdays) ? b.weekdays.filter((n: unknown) => Number.isInteger(n) && Number(n) >= 1 && Number(n) <= 7) : [1, 2, 3, 4, 5, 6, 7];
-    db.prepare("UPDATE automation_schedule SET enabled=?,interval_minutes=?,active_start=?,active_end=?,weekdays=?,timezone=?,next_run_at=?,updated_at=? WHERE id='default'").run(
-      b?.enabled ? 1 : 0, interval, b?.activeStart || null, b?.activeEnd || null, JSON.stringify(weekdays), b?.timezone || "Asia/Kolkata", b?.enabled ? new Date(Date.now() + interval * 60_000).toISOString() : null, now(),
+    const whole = (value: unknown, fallback: number, min: number, max: number) => Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.floor(Number(value)))) : fallback;
+    const capture = { maxStreamDurationSeconds: whole(b?.maxStreamDurationSeconds, defaultCaptureSettings.maxStreamDurationSeconds, 3, 60), captureTimeoutSeconds: whole(b?.captureTimeoutSeconds, defaultCaptureSettings.captureTimeoutSeconds, 3, 60), candidateFrameCount: whole(b?.candidateFrameCount, defaultCaptureSettings.candidateFrameCount, 1, 12), captureRetries: whole(b?.captureRetries, defaultCaptureSettings.captureRetries, 0, 3), minIntervalSeconds: whole(b?.minIntervalSeconds, defaultCaptureSettings.minIntervalSeconds, 30, 86400), dailyCap: whole(b?.dailyCap, defaultCaptureSettings.dailyCap, 1, 1000) };
+    db.prepare("UPDATE automation_schedule SET enabled=?,interval_minutes=?,active_start=?,active_end=?,weekdays=?,timezone=?,next_run_at=?,max_stream_duration_seconds=?,capture_timeout_seconds=?,candidate_frame_count=?,capture_retries=?,min_capture_interval_seconds=?,daily_capture_cap=?,updated_at=? WHERE id='default'").run(
+      b?.enabled ? 1 : 0, interval, b?.activeStart || null, b?.activeEnd || null, JSON.stringify(weekdays), b?.timezone || "Asia/Kolkata", b?.enabled ? new Date(Date.now() + interval * 60_000).toISOString() : null, capture.maxStreamDurationSeconds, capture.captureTimeoutSeconds, capture.candidateFrameCount, capture.captureRetries, capture.minIntervalSeconds, capture.dailyCap, now(),
     );
     return { ok: true };
   });
-  app.post("/api/v1/automation/scan-now", { preHandler: [auth, csrf] }, async (_req: any, reply) => reply.code(409).send({ error: "Live camera capture is unavailable: this installation is in upload mode." }));
+  app.post("/api/v1/automation/scan-now", { preHandler: [auth, csrf] }, async (_req: any, reply) => {
+    try { const scanId = await startCameraCapture(); return reply.code(202).send({ scan: { id: scanId, source: "camera", status: "running" } }); }
+    catch (error) { const message = error instanceof Error ? error.message : String(error); return reply.code(message.startsWith("capture_rate_limited") || message.startsWith("daily_capture_cap") ? 429 : 409).send({ error: message }); }
+  });
   app.put("/api/v1/camera/calibration", { preHandler: [auth, csrf] }, async (req: any, reply) => {
     const b = req.body as any;
     if (!Array.isArray(b?.quad) || b.quad.length !== 4 || !b.quad.every((p: any) => Number.isFinite(p?.x) && Number.isFinite(p?.y) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)) return reply.code(400).send({ error: "quad must contain four normalized corner points" });
@@ -1197,10 +1319,10 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     },
   );
   const scheduler = new Scheduler(db, async () => {
-    /* camera scans require a configured real adapter; no fabricated capture */
+    try { await startCameraCapture(); } catch (error) { app.log.warn({ error: error instanceof Error ? error.message : String(error) }, "scheduled camera capture was not started"); }
   });
   scheduler.start();
-  app.addHook("onClose", async () => scheduler.stop());
+  app.addHook("onClose", async () => { scheduler.stop(); await adapter.stopStream().catch(() => undefined); });
   const web = path.resolve(root, "../web/dist");
   if (fs.existsSync(web)) app.register(statik, { root: web, prefix: "/" });
   return app;
