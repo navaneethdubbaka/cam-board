@@ -1,0 +1,7 @@
+import { describe,it,expect } from 'vitest'; import path from 'node:path'; import { decrypt,encrypt,normalize,resolveDataDir,resolveStoragePaths,similarity } from './lib.js'; import { MockAdapter,DemoUploadAdapter } from './camera.js';
+describe('security and reconciliation primitives',()=>{
+ it('round-trips AES-256-GCM credentials',()=>{const key='a'.repeat(64);expect(decrypt(encrypt('private',key),key)).toBe('private');});
+ it('normalizes and scores repeated handwriting',()=>{expect(normalize('Buy milk!')).toBe('buy milk');expect(similarity('Buy milk','buy milk')).toBe(1);expect(similarity('buy milk','call mom')).toBeLessThan(.4);});
+ it('keeps demo camera honestly unconfigured and mock stream cleans up',async()=>{expect(await new DemoUploadAdapter().status()).toEqual({status:'not_configured',detail:'Demo upload mode: no camera configured'});const m=new MockAdapter();await m.startStream();await m.stopStream();expect(m.stopped).toBe(true);});
+ it('keeps database, uploads, and setup token together under DATA_DIR',()=>{const old=process.env.DATA_DIR;process.env.DATA_DIR='/tmp/whiteboard-data';try{const dataDir=resolveDataDir();const paths=resolveStoragePaths(dataDir,undefined);expect(dataDir).toBe(path.resolve('/tmp/whiteboard-data'));expect(paths.databasePath).toBe(path.join(dataDir,'whiteboard.db'));expect(paths.uploadsDir).toBe(path.join(dataDir,'uploads'));expect(paths.setupTokenPath).toBe(path.join(dataDir,'setup-token.txt'));}finally{if(old===undefined)delete process.env.DATA_DIR;else process.env.DATA_DIR=old;}});
+});

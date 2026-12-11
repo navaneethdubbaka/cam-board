@@ -1,0 +1,12 @@
+{
+  "name": "whiteboard-ai",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "npm run dev -w @whiteboard/api",
+    "build": "npm run build -w @whiteboard/shared && npm run build -w @whiteboard/api && npm run build -w @whiteboard/web",
+    "typecheck": "npm run build -w @whiteboard/shared && npm run typecheck -w @whiteboard/api && npm run typecheck -w @whiteboard/web",
+    "test": "npm run test --workspaces"
+  }
+}
