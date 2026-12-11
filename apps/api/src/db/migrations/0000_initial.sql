@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS camera_connections (id TEXT PRIMARY KEY,adapter TEXT 
 CREATE TABLE IF NOT EXISTS camera_calibration (id TEXT PRIMARY KEY,quad TEXT NOT NULL,settings TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS camera_snapshots (id TEXT PRIMARY KEY,scan_id TEXT,path TEXT NOT NULL,processed_path TEXT,quality TEXT NOT NULL,good INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scan_jobs (id TEXT PRIMARY KEY,source TEXT NOT NULL,status TEXT NOT NULL,progress TEXT NOT NULL DEFAULT 'queued',error TEXT,started_at TEXT,finished_at TEXT,created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS scan_results (id TEXT PRIMARY KEY,scan_id TEXT NOT NULL UNIQUE REFERENCES scan_jobs(id) ON DELETE CASCADE,raw_json TEXT NOT NULL,validated_json TEXT,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scan_results (id TEXT PRIMARY KEY,scan_id TEXT NOT NULL UNIQUE REFERENCES scan_jobs(id) ON DELETE CASCADE,raw_json TEXT NOT NULL,validated_json TEXT,coerced_items INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS categories (id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,color TEXT NOT NULL DEFAULT '#2563eb',created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS whiteboard_items (id TEXT PRIMARY KEY,scan_id TEXT NOT NULL REFERENCES scan_jobs(id),original_text TEXT NOT NULL,normalized_text TEXT NOT NULL,bbox TEXT,confidence REAL NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS wb_normalized_idx ON whiteboard_items(normalized_text);

@@ -1,7 +1,10 @@
+name: cam-board
+
 services:
-  whiteboard-api:
+  cam-board:
     build: .
-    container_name: whiteboard-ai
+    image: cam-board
+    container_name: cam-board
     restart: unless-stopped
     ports:
       - "127.0.0.1:8790:8790"
@@ -10,7 +13,7 @@ services:
       DATABASE_PATH: /data/whiteboard.db
       PORT: "8790"
       HOST: "0.0.0.0"
-      WHITEBOARD_ENCRYPTION_KEY: ${WHITEBOARD_ENCRYPTION_KEY:-}
+      CAM_BOARD_ENCRYPTION_KEY: ${CAM_BOARD_ENCRYPTION_KEY:-}
       VISION_BASE_URL: ${VISION_BASE_URL:-}
       VISION_API_KEY: ${VISION_API_KEY:-}
       VISION_MODEL: ${VISION_MODEL:-}

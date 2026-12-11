@@ -1,6 +1,6 @@
-# Whiteboard AI
+# Cam Board
 
-Private, self-hosted whiteboard task management. The API and built React app are served only on `127.0.0.1:8790`; SQLite uses WAL mode at `data/whiteboard.db`.
+Cam Board is private, self-hosted whiteboard task management. The API and built React app are served only on `127.0.0.1:8790`; SQLite uses WAL mode at `data/whiteboard.db`.
 
 ## Start
 
@@ -16,7 +16,7 @@ On an empty database the server writes a one-time token to `data/setup-token.txt
 
 Log in, choose **Scan whiteboard now**, and upload an image. It is recorded as `demo`, the original is retained under the data volume, and it moves through preprocessing and reconciliation. Without `VISION_BASE_URL`, `VISION_API_KEY`, and `VISION_MODEL`, it intentionally finishes as `pending_vision`; it never invents extracted tasks. Set those to an OpenAI-compatible multimodal endpoint, then upload again.
 
-`WHITEBOARD_ENCRYPTION_KEY` must be exactly 64 hexadecimal characters before credentials can be stored. It is used solely for AES-256-GCM credential encryption and must be backed up safely.
+`CAM_BOARD_ENCRYPTION_KEY` must be exactly 64 hexadecimal characters before credentials can be stored. It is used solely for AES-256-GCM credential encryption and must be backed up safely. When renaming an existing deployment, change only the variable name and keep its value exactly the same so stored credentials remain decryptable.
 
 ## Eufy and Cloudflare remaining work
 
