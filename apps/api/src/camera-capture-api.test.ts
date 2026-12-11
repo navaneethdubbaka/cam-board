@@ -2,13 +2,15 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "./server.js";
+import { encrypt } from "./lib.js";
 import type { CameraAdapter, CameraCredentials, CameraDevice, CameraStatus, CameraStream } from "./camera.js";
 
 class TestAdapter implements CameraAdapter {
   stopped = 0;
+  connects = 0;
   mode: "unknown-codec" | "never" = "unknown-codec";
   private source?: Readable;
-  async connect(_credentials: CameraCredentials) {}
+  async connect(_credentials: CameraCredentials) { this.connects++; }
   async listDevices(): Promise<CameraDevice[]> { return [{ serial: "T8124-test", name: "SoloCam", model: "T8124", battery: 90 }]; }
   async selectDevice() {}
   async status(): Promise<CameraStatus> { return { status: "connected", deviceId: "T8124-test", battery: 90, streaming: this.stopped === 0 }; }
@@ -35,6 +37,21 @@ function setup(adapter = new TestAdapter()) {
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("camera capture API cleanup and limits", () => {
+  it("rebuilds a persisted connected camera on boot and restores its selected device", async () => {
+    const priorKey = process.env.CAM_BOARD_ENCRYPTION_KEY;
+    process.env.CAM_BOARD_ENCRYPTION_KEY = "a".repeat(64);
+    try {
+      const db = new DatabaseSync(":memory:"); const adapter = new TestAdapter();
+      const stamp = new Date().toISOString(); const sealed = encrypt(JSON.stringify({ email: "camera@example.invalid", password: "secret", countryCode: "US" }));
+      db.exec("CREATE TABLE encrypted_credentials (id TEXT PRIMARY KEY,kind TEXT NOT NULL UNIQUE,ciphertext TEXT NOT NULL,iv TEXT NOT NULL,tag TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL); CREATE TABLE camera_connections (id TEXT PRIMARY KEY,adapter TEXT NOT NULL,status TEXT NOT NULL,device_id TEXT,last_error TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);");
+      db.prepare("INSERT INTO encrypted_credentials VALUES (?,?,?,?,?,?,?)").run("credential", "eufy", sealed.ciphertext, sealed.iv, sealed.tag, stamp, stamp);
+      db.prepare("INSERT INTO camera_connections VALUES (?,?,?,?,?,?,?)").run("eufy", "eufy", "connected", "T8124-test", null, stamp, stamp);
+      const app = createApp({ db, adapter, reconnectOnBoot: true } as any); apps.push({ app, db });
+      await app.ready();
+      expect(adapter.connects).toBe(1);
+      expect((await adapter.status()).deviceId).toBe("T8124-test");
+    } finally { if (priorKey === undefined) delete process.env.CAM_BOARD_ENCRYPTION_KEY; else process.env.CAM_BOARD_ENCRYPTION_KEY = priorKey; }
+  });
   it("stops the stream and marks the scan failed when decoding throws", async () => {
     const { app, db, adapter, headers } = setup();
     db.prepare("UPDATE automation_schedule SET capture_retries=0").run();

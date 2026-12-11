@@ -10,5 +10,5 @@ export async function api<T>(path:string, init:RequestInit = {}):Promise<T>{
   if (!response.ok) throw new ApiError(response.status,body.error || response.statusText);
   return body as T;
 }
-export async function uploadScan(file:File){ const form = new FormData(); form.append('image',file); return api<{scan:{id:string}}>('/scans',{method:'POST',body:form}); }
+export async function uploadScan(file:File,applyCalibration=true){ const form = new FormData(); form.append('image',file); form.append('applyCalibration',String(applyCalibration)); return api<{scan:{id:string}}>('/scans',{method:'POST',body:form}); }
 export const write = <T>(path:string, method:'POST'|'PUT'|'PATCH'|'DELETE', body?:unknown) => api<T>(path,{method,body:body === undefined ? undefined : JSON.stringify(body)});

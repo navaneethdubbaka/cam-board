@@ -6,7 +6,7 @@ import { EufySecurity, P2PConnectionType, type Device, type StreamMetadata } fro
 export type CameraCredentials = { email: string; password: string; countryCode: string };
 export type CameraDevice = { serial: string; name: string; model: string; battery?: number };
 export type CameraState = "not_configured" | "authenticating" | "needs_2fa" | "connected" | "error";
-export type CameraStatus = { status: CameraState; detail?: string; lastError?: string; battery?: number; devices?: CameraDevice[]; deviceId?: string; challengeType?: "email" | "captcha"; streaming?: boolean };
+export type CameraStatus = { status: CameraState; detail?: string; lastError?: string; battery?: number; devices?: CameraDevice[]; deviceId?: string; deviceName?: string; challengeType?: "email" | "captcha"; streaming?: boolean };
 export type CameraStream = { video: Readable; metadata: StreamMetadata };
 
 /** This deliberately small boundary lets capture be tested without Eufy hardware. */
@@ -88,7 +88,7 @@ export class EufyAdapter implements CameraAdapter {
   async selectDevice(serial: string): Promise<void> { if (!this.devicesResolved || !this.devices.some((device) => device.serial === serial)) throw new Error("Selected Eufy camera was not discovered"); this.selectedDevice = serial; }
   async status(): Promise<CameraStatus> {
     const selected = this.devices.find((device) => device.serial === this.selectedDevice);
-    return { status: this.state, detail: this.lastError, lastError: this.lastError, ...(selected?.battery === undefined ? {} : { battery: selected.battery }), ...(this.selectedDevice ? { deviceId: this.selectedDevice } : {}), ...(this.challengeState ? { challengeType: this.challengeState.type } : {}), streaming: this.streamLock, devices: this.devicesResolved ? this.devices : [] };
+    return { status: this.state, detail: this.lastError, lastError: this.lastError, ...(selected?.battery === undefined ? {} : { battery: selected.battery }), ...(selected ? { deviceName: selected.name } : {}), ...(this.selectedDevice ? { deviceId: this.selectedDevice } : {}), ...(this.challengeState ? { challengeType: this.challengeState.type } : {}), streaming: this.streamLock, devices: this.devicesResolved ? this.devices : [] };
   }
   async startStream(deviceId: string, maxDurationSeconds: number): Promise<CameraStream> {
     if (!this.client || this.state !== "connected") throw new Error("Eufy camera is not connected"); if (this.streamLock) throw new Error("A camera stream is already active"); if (!this.devices.some((device) => device.serial === deviceId)) throw new Error("Selected Eufy camera was not discovered");

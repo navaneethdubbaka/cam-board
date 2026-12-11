@@ -38,8 +38,9 @@ const { databasePath, uploadsDir, setupTokenPath } =
   resolveStoragePaths(dataDir);
 const preprocessWorker = path.resolve(root, "../../scripts/preprocess.py");
 const execFileAsync = promisify(execFile);
+const IGNORE_WINDOW_DAYS = 30;
 type App = ReturnType<typeof Fastify>;
-export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
+export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOnBoot?: boolean } = {}) {
   const db = opts.db || getDb(databasePath);
   migrate(db);
   ensureDir(uploadsDir);
@@ -158,6 +159,16 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   function credentialConfigured(kind: string) {
     return !!db.prepare("SELECT 1 FROM encrypted_credentials WHERE kind=?").get(kind);
   }
+  function ignoreExpiresAt() {
+    return new Date(Date.now() + IGNORE_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  }
+  function addIgnoredSourceItem(title: string, reason: string) {
+    const createdAt = now();
+    const expiresAt = ignoreExpiresAt();
+    db.prepare("INSERT INTO ignored_source_items (id,normalized_text,reason,created_at,expires_at) VALUES (?,?,?,?,?) ON CONFLICT(normalized_text) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,expires_at=excluded.expires_at")
+      .run(id(), normalize(title), reason, createdAt, expiresAt);
+    return expiresAt;
+  }
   function storeCredential(kind: string, value: unknown) {
     const sealed = encrypt(JSON.stringify(value));
     db.prepare("INSERT INTO encrypted_credentials VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind) DO UPDATE SET ciphertext=excluded.ciphertext,iv=excluded.iv,tag=excluded.tag,updated_at=excluded.updated_at")
@@ -183,7 +194,15 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   }
   async function cameraStatus() {
     const status = await adapter.status(); const stats = cameraCaptureStats();
-    return { ...status, capture_in_progress: captureLock.active, last_capture_at: stats.lastCaptureAt, captures_today: stats.capturesToday };
+    // A failed boot reconnect must remain visible even if no in-memory client exists.
+    const saved = db.prepare("SELECT status,last_error,device_id FROM camera_connections WHERE id='eufy'").get() as any;
+    const unavailableDespiteCredential = credentialConfigured("eufy") && status.status === "not_configured" && saved?.status === "error";
+    return {
+      ...(unavailableDespiteCredential ? { ...status, status: "error", detail: saved.last_error, lastError: saved.last_error, deviceId: status.deviceId || saved.device_id || undefined } : status),
+      capture_in_progress: captureLock.active,
+      last_capture_at: stats.lastCaptureAt,
+      captures_today: stats.capturesToday,
+    };
   }
   function enforceCaptureLimits(settings: CaptureSettings) {
     const stats = cameraCaptureStats();
@@ -207,6 +226,35 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     db.prepare("INSERT INTO camera_connections VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET adapter=excluded.adapter,status=excluded.status,device_id=excluded.device_id,last_error=excluded.last_error,updated_at=excluded.updated_at")
       .run("eufy", "eufy", status.status, status.deviceId || prior?.device_id || null, status.lastError || status.detail || null, now(), now());
   }
+  async function reconnectSavedCamera(force = false) {
+    const connection = db.prepare("SELECT status,device_id FROM camera_connections WHERE id='eufy'").get() as any;
+    const encrypted = db.prepare("SELECT ciphertext,iv,tag FROM encrypted_credentials WHERE kind='eufy'").get() as any;
+    if (!encrypted) throw new Error("not_configured");
+    if (!force && connection?.status !== "connected") return await cameraStatus();
+    try {
+      // Keep plaintext credentials in this narrow scope only; never log or return them.
+      const credentials = JSON.parse(decrypt(encrypted));
+      await adapter.connect(credentials);
+      if (connection?.device_id) await adapter.selectDevice(connection.device_id);
+      const status = await adapter.status();
+      if (status.status !== "connected") throw new Error(status.lastError || `camera reconnect ended in ${status.status}`);
+      persistCameraStatus(status);
+      return await cameraStatus();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      persistCameraStatus({ status: "error", deviceId: connection?.device_id, lastError: reason });
+      throw new Error(reason);
+    }
+  }
+  // Fastify waits for this hook before binding the listener, so a persisted connected
+  // Eufy setup is restored after a container restart rather than looking unconfigured.
+  if (!opts.adapter || opts.reconnectOnBoot) app.addHook("onReady", async () => {
+    const connection = db.prepare("SELECT status FROM camera_connections WHERE id='eufy'").get() as any;
+    if (credentialConfigured("eufy") && connection?.status === "connected") {
+      try { await reconnectSavedCamera(); }
+      catch (error) { app.log.warn({ error: error instanceof Error ? error.message : String(error) }, "saved Eufy camera reconnect failed"); }
+    }
+  });
   app.get("/api/v1/health", async () => ({
     ok: true,
     service: "cam-board",
@@ -463,9 +511,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
           now(),
           t.id,
         );
-        db.prepare(
-          "INSERT OR IGNORE INTO ignored_source_items VALUES (?,?,?,?)",
-        ).run(id(), normalize(t.title), "manually deleted task", now());
+        addIgnoredSourceItem(t.title, "manually deleted task");
       });
       audit("delete", "task", t.id);
       return { ok: true };
@@ -536,9 +582,13 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
   async function processScan(scanId: string, filePath: string) {
     // Capture time belongs to the scan job. It is deliberately read once rather than
     // taking a fresh server "now" while the vision provider is responding.
-    const captureAt = (db.prepare("SELECT created_at FROM scan_jobs WHERE id=?").get(scanId) as any)?.created_at || now();
-    const source = (db.prepare("SELECT source FROM scan_jobs WHERE id=?").get(scanId) as any)?.source;
-    const savedCalibration = source === "camera" ? db.prepare("SELECT quad FROM camera_calibration WHERE id='default'").get() as any : null;
+    const scan = db.prepare("SELECT created_at,source,calibration_requested FROM scan_jobs WHERE id=?").get(scanId) as any;
+    const captureAt = scan?.created_at || now();
+    const source = scan?.source;
+    // Camera scans always use the saved quad. Uploads opt in through the multipart field.
+    const savedCalibration = source === "camera" || !!scan?.calibration_requested
+      ? db.prepare("SELECT quad FROM camera_calibration WHERE id='default'").get() as any
+      : null;
     const quad = savedCalibration ? JSON.parse(savedCalibration.quad) as { x: number; y: number }[] : null;
     const timezone = (db.prepare("SELECT timezone FROM automation_schedule WHERE id='default'").get() as any)?.timezone || "Asia/Kolkata";
     const step = (x: string) => {
@@ -579,7 +629,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       const image = fs.readFileSync(preprocessing.transformedPath || filePath).toString("base64");
       const prompt = `Return JSON only. The top-level object MUST include detected_items as an array. Use this shape: {scan_id,image_quality:{score,issues},detected_items:[{original_text,normalized_title,description,item_type,explicit_date_time,due,estimated_duration_minutes,priority,completed,confidence,bbox,ambiguities,suggested_actions}]}. scan_id=${scanId}
 
-item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown. Headings, titles, separators, arrows and group labels MUST be note. Anything already done or crossed out MUST still be task with completed: true. Extract every written temporal expression separately from normalized_title: normalized_title must contain only the clean actionable title, while explicit_date_time contains the exact raw temporal phrase (for example "Friday 4pm", "by 20th", "tomorrow", "daily 9:30am"). For deadline wording beginning with "by", also put the raw phrase in due. Do not normalize, calculate, or convert dates/times to ISO. Do not invent a date or time: use null when no temporal words are written. A line marked MEETING is a calendar_event; daily/every day remains in explicit_date_time.`;
+item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown. Headings, titles, separators, arrows and group labels MUST be note. Completion markings are critical: set completed:true for a strikethrough, a line drawn THROUGH text, an X/cross through text, a drawn tick/checkmark, the written words "done" or "completed", a ✅, or a ticked checkbox. Underline alone is emphasis and MUST NOT mean completed. A completed item is still a task with completed:true. Extract every written temporal expression separately from normalized_title: normalized_title must contain only the clean actionable title, while explicit_date_time contains the exact raw temporal phrase (for example "Friday 4pm", "by 20th", "tomorrow", "daily 9:30am"). For deadline wording beginning with "by", also put the raw phrase in due. Do not normalize, calculate, or convert dates/times to ISO. Do not invent a date or time: use null when no temporal words are written. A line marked MEETING is a calendar_event; daily/every day remains in explicit_date_time.`;
       let parsed: any;
       let lastError: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -643,7 +693,48 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         throw new Error("vision provider returned invalid JSON: " + String(lastError));
       }
       step("reconciling");
+      const summary = { detected: parsed.detected_items.length, created: 0, sentToReview: 0, skippedUnchanged: 0, completed: 0, ignored: 0 };
+      const reconciliation = setting("reconciliation", { autoReopenFromWhiteboard: false });
       tx(() => {
+        const queueReview = (kind: string, payload: unknown) => {
+          db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(id(), scanId, kind, JSON.stringify(payload), "pending", now(), null);
+          summary.sentToReview++;
+        };
+        const mapItem = (whiteboardItemId: string, taskId: string) => {
+          db.prepare("INSERT OR IGNORE INTO source_mappings VALUES (?,?,?,?,?,?)").run(id(), whiteboardItemId, taskId, scanId, now(), now());
+        };
+        const setCompletion = (task: any, completed: boolean, reason: string) => {
+          if (!!task.completed === completed) return false;
+          const before = taskOut(task);
+          const after = { ...before, completed, reconciliationReason: reason };
+          db.prepare("UPDATE tasks SET completed=?,updated_at=? WHERE id=?").run(completed ? 1 : 0, now(), task.id);
+          db.prepare("INSERT INTO task_revisions VALUES (?,?,?,?,?,?)").run(id(), task.id, completed ? "completed_from_whiteboard" : "reopened_from_whiteboard", JSON.stringify(before), JSON.stringify(after), now());
+          audit(completed ? "completed_from_whiteboard" : "reopened_from_whiteboard", "task", task.id, { scanId, reason });
+          if (completed) summary.completed++;
+          return true;
+        };
+        const reconcileMatchedTask = (task: any, whiteboardItemId: string, item: any, title: string, temporal: any) => {
+          mapItem(whiteboardItemId, task.id);
+          if (item.completed && !task.completed) {
+            setCompletion(task, true, "completed from whiteboard strikethrough/checkmark/done marking");
+            return;
+          }
+          if (!item.completed && task.completed) {
+            if (reconciliation.autoReopenFromWhiteboard === true) {
+              setCompletion(task, false, "reopened from clearly active whiteboard item (automatic reopen enabled)");
+            } else {
+              queueReview("completed_task_reappeared_active", { item, taskId: task.id, reason: "completed task reappeared unstruck; automatic reopen is disabled" });
+            }
+            return;
+          }
+          if (task.manual_edited || item.confidence < 0.85) {
+            summary.skippedUnchanged++;
+            return;
+          }
+          const changed = task.title !== title || task.description !== (item.description || "") || task.priority !== (item.priority || "normal") || task.due_at !== temporal.dueAt || task.scheduled_at !== temporal.scheduledAt;
+          if (!changed) { summary.skippedUnchanged++; return; }
+          db.prepare("UPDATE tasks SET title=?,description=?,priority=?,due_at=?,scheduled_at=?,temporal_phrase=?,temporal_timezone=?,temporal_inferred=?,updated_at=? WHERE id=?").run(title, item.description || "", item.priority || "normal", temporal.dueAt, temporal.scheduledAt, temporal.temporalPhrase, temporal.timezone, temporal.inferred ? 1 : 0, now(), task.id);
+        };
         db.prepare(
           "INSERT INTO scan_results (id,scan_id,raw_json,validated_json,coerced_items,created_at) VALUES (?,?,?,?,?,?)",
         ).run(
@@ -665,19 +756,30 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           const ambiguities = [...item.ambiguities, ...(temporal.ambiguity ? [temporal.ambiguity] : [])];
           const title = cleanTitle(item.normalized_title, temporalPhrase, item.item_type);
           const norm = normalize(title);
-          if (
-            db
-              .prepare(
-                "SELECT 1 FROM ignored_source_items WHERE normalized_text=?",
-              )
-              .get(norm)
-          )
-            continue;
           const candidate = db
             .prepare(
               "SELECT w.*,m.task_id,t.manual_edited,t.completed FROM whiteboard_items w JOIN source_mappings m ON m.whiteboard_item_id=w.id LEFT JOIN tasks t ON t.id=m.task_id WHERE w.normalized_text=? ORDER BY w.created_at DESC LIMIT 1",
             )
             .get(norm) as any;
+          const ignored = !!db.prepare("SELECT 1 FROM ignored_source_items WHERE normalized_text=? AND expires_at>?").get(norm, now());
+          let matchedTask: any = null;
+          if (candidate?.task_id) matchedTask = db.prepare("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL").get(candidate.task_id) as any;
+          if (!matchedTask) {
+            const near = db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL").all() as any[];
+            const match = near.map((t) => ({ ...t, s: similarity(t.title, norm) })).sort((a, b) => b.s - a.s)[0];
+            if (match && match.s >= 0.7) matchedTask = match;
+          }
+          // An ignore only prevents a new task. Matching happens first so a visible
+          // completion marking can always reconcile an already-known task.
+          if (ignored) {
+            if (matchedTask && item.completed && !matchedTask.completed) {
+              const wid = id();
+              db.prepare("INSERT INTO whiteboard_items (id,scan_id,original_text,normalized_text,bbox,confidence,status,temporal_phrase,resolved_due_at,resolved_scheduled_at,temporal_timezone,temporal_inferred,ambiguities,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                .run(wid, scanId, item.original_text, norm, JSON.stringify(item.bbox || null), item.confidence, "seen", temporal.temporalPhrase, temporal.dueAt, temporal.scheduledAt, temporal.timezone, temporal.inferred ? 1 : 0, JSON.stringify(ambiguities), now());
+              reconcileMatchedTask(matchedTask, wid, item, title, temporal);
+            } else summary.ignored++;
+            continue;
+          }
           const wid = id();
           db.prepare(
             "INSERT INTO whiteboard_items (id,scan_id,original_text,normalized_text,bbox,confidence,status,temporal_phrase,resolved_due_at,resolved_scheduled_at,temporal_timezone,temporal_inferred,ambiguities,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -699,7 +801,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           );
           if (item.item_type === "calendar_event") {
             if (!temporal.scheduledAt) {
-              db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(id(), scanId, "calendar_event_without_start", JSON.stringify({ item, temporal, ambiguities }), "pending", now(), null);
+              queueReview("calendar_event_without_start", { item, temporal, ambiguities });
               continue;
             }
             const duration = item.estimated_duration_minutes || Number(process.env.CALENDAR_DEFAULT_DURATION_MINUTES || "30");
@@ -710,52 +812,21 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
               db.prepare("UPDATE calendar_events SET description=?,start_at=?,end_at=?,rrule=?,temporal_phrase=?,temporal_timezone=?,temporal_inferred=?,updated_at=? WHERE id=?").run(item.description || "", temporal.scheduledAt, endAt, temporal.rrule, temporal.temporalPhrase, temporal.timezone, inferred ? 1 : 0, now(), existing.id);
             } else if (!existing && item.confidence >= 0.85) {
               db.prepare("INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,category_id,rrule,task_id,temporal_phrase,temporal_timezone,temporal_inferred,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id(), title, item.description || "", temporal.scheduledAt, endAt, 0, null, temporal.rrule, null, temporal.temporalPhrase, temporal.timezone, inferred ? 1 : 0, now(), now());
+              summary.created++;
             } else {
-              db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(id(), scanId, "low_confidence", JSON.stringify({ item, temporal, ambiguities }), "pending", now(), null);
+              queueReview("low_confidence", { item, temporal, ambiguities });
             }
             continue;
           }
           if (candidate?.task_id) {
-            if (candidate.manual_edited) {
-              if (item.completed && !candidate.completed)
-                db.prepare(
-                  "UPDATE tasks SET completed=1,updated_at=? WHERE id=?",
-                ).run(now(), candidate.task_id);
-            } else if (item.confidence >= 0.85) {
-              // A clean title with a changed high-confidence date is an update, not a new task.
-              db.prepare("UPDATE tasks SET title=?,description=?,priority=?,completed=?,due_at=?,scheduled_at=?,temporal_phrase=?,temporal_timezone=?,temporal_inferred=?,updated_at=? WHERE id=?").run(title, item.description || "", item.priority || "normal", item.completed ? 1 : 0, temporal.dueAt, temporal.scheduledAt, temporal.temporalPhrase, temporal.timezone, temporal.inferred ? 1 : 0, now(), candidate.task_id);
-              db.prepare(
-                "UPDATE source_mappings SET last_seen_scan_id=?,updated_at=? WHERE whiteboard_item_id=?",
-              ).run(scanId, now(), candidate.id);
-            }
+            if (matchedTask) reconcileMatchedTask(matchedTask, wid, item, title, temporal);
+            else summary.skippedUnchanged++;
             continue;
           }
-          const near = db
-            .prepare("SELECT id,title FROM tasks WHERE deleted_at IS NULL")
-            .all() as any[];
-          const match = near
-            .map((t) => ({ ...t, s: similarity(t.title, norm) }))
-            .sort((a, b) => b.s - a.s)[0];
-          if (match && match.s >= 0.7) {
-            if (match.s < 0.88)
-              db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(
-                id(),
-                scanId,
-                "ambiguous_match",
-                JSON.stringify({ item, taskId: match.id, similarity: match.s }),
-                "pending",
-                now(),
-                null,
-              );
-            else
-              db.prepare("INSERT INTO source_mappings VALUES (?,?,?,?,?,?)").run(
-                id(),
-                wid,
-                match.id,
-                scanId,
-                now(),
-                now(),
-              );
+          if (matchedTask) {
+            if (matchedTask.s < 0.88)
+              queueReview("ambiguous_match", { item, taskId: matchedTask.id, similarity: matchedTask.s });
+            else reconcileMatchedTask(matchedTask, wid, item, title, temporal);
             continue;
           }
           if (item.confidence >= 0.85) {
@@ -788,23 +859,17 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
               now(),
               now(),
             );
+            summary.created++;
+            if (item.completed) audit("created_completed_from_whiteboard", "task", tid, { scanId, reason: "completed from whiteboard strikethrough/checkmark/done marking" });
           } else
-            db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(
-              id(),
-              scanId,
-              "low_confidence",
-              JSON.stringify(item),
-              "pending",
-              now(),
-              null,
-            );
+            queueReview("low_confidence", item);
         }
       });
       db.prepare(
-        "UPDATE scan_jobs SET status='done',progress='done',finished_at=? WHERE id=?",
-      ).run(now(), scanId);
+        "UPDATE scan_jobs SET status='done',progress='done',summary=?,finished_at=? WHERE id=?",
+      ).run(JSON.stringify(summary), now(), scanId);
       progress.set(scanId, "done");
-      audit("scan_reconciled", "scan", scanId, { coercedItems });
+      audit("scan_reconciled", "scan", scanId, { coercedItems, summary });
     } catch (e) {
       const diagnostic = JSON.stringify({
         parse_error: String(e),
@@ -954,15 +1019,16 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         const o = fs.createWriteStream(dest);
         file.file.pipe(o).on("finish", ok).on("error", bad);
       });
+      const applyCalibration = String((file.fields as any)?.applyCalibration?.value || "true") !== "false";
       db.prepare(
-        "INSERT INTO scan_jobs (id,source,status,progress,started_at,created_at) VALUES (?, 'demo','running','capturing',?,?)",
-      ).run(scanId, now(), now());
+        "INSERT INTO scan_jobs (id,source,status,progress,started_at,created_at,calibration_requested) VALUES (?, 'upload','running','capturing',?,?,?)",
+      ).run(scanId, now(), now(), applyCalibration ? 1 : 0);
       progress.set(scanId, "capturing");
       void processScan(scanId, dest);
       audit("scan_upload", "scan", scanId);
       return reply
         .code(202)
-        .send({ scan: { id: scanId, source: "demo", status: "running" } });
+        .send({ scan: { id: scanId, source: "upload", status: "running" } });
     },
   );
   app.get("/api/v1/scans", { preHandler: auth }, async () => ({
@@ -988,7 +1054,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         ambiguities: JSON.parse(item.ambiguities || "[]"),
       }));
       const snapshot = db.prepare("SELECT calibration_applied,calibration_quad,quality FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.id) as any;
-      return { ...s, items, calibration: snapshot ? { applied: !!snapshot.calibration_applied, quad: snapshot.calibration_quad ? JSON.parse(snapshot.calibration_quad) : null, quality: JSON.parse(snapshot.quality) } : null };
+      return { ...s, summary: JSON.parse(s.summary || "{}"), items, calibration: snapshot ? { applied: !!snapshot.calibration_applied, quad: snapshot.calibration_quad ? JSON.parse(snapshot.calibration_quad) : null, quality: JSON.parse(snapshot.quality) } : null };
     },
   );
   app.get(
@@ -1012,7 +1078,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           "unknown";
         if (p !== last) {
           reply.raw.write(
-            `event: progress\\ndata: ${JSON.stringify({ stage: p })}\\n\\n`,
+            `event: progress\ndata: ${JSON.stringify({ stage: p })}\n\n`,
           );
           last = p;
         }
@@ -1070,6 +1136,13 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     return reply.code(201).send({ imageUrl: `/api/v1/camera/frame/${frameId}` });
   });
   app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
+  app.post("/api/v1/camera/reconnect", { preHandler: [auth, csrf] }, async (_req: any, reply) => {
+    try { return await reconnectSavedCamera(true); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return reply.code(message === "not_configured" ? 409 : 502).send({ error: message, status: "error" });
+    }
+  });
   app.get("/api/v1/dashboard", { preHandler: auth }, async () => {
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const today = dayBounds(general.timezone || "Asia/Kolkata");
@@ -1218,11 +1291,25 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     } else {
       const item = payload.item || payload;
       const title = item?.normalized_title || item?.original_text;
-      if (title) db.prepare("INSERT OR IGNORE INTO ignored_source_items VALUES (?,?,?,?)").run(id(), normalize(title), "review rejected", now());
+      if (title) addIgnoredSourceItem(title, "review rejected");
     }
     db.prepare("UPDATE review_queue SET status=?,resolved_at=? WHERE id=?").run(action === "approve" ? "approved" : "rejected", now(), row.id);
     audit(action + "_review", "review", row.id);
     return { ok: true };
+  });
+  app.get("/api/v1/ignored-items", { preHandler: auth }, async () => ({
+    items: db.prepare("SELECT id,normalized_text,reason,created_at,expires_at FROM ignored_source_items WHERE expires_at>? ORDER BY created_at DESC").all(now()),
+  }));
+  app.delete("/api/v1/ignored-items/:id", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const result = db.prepare("DELETE FROM ignored_source_items WHERE id=?").run(req.params.id);
+    if (!result.changes) return reply.code(404).send({ error: "ignored item not found" });
+    audit("remove_ignored_item", "ignored_source_item", req.params.id);
+    return { ok: true };
+  });
+  app.delete("/api/v1/ignored-items", { preHandler: [auth, csrf] }, async () => {
+    const result = db.prepare("DELETE FROM ignored_source_items").run();
+    audit("clear_ignored_items", "ignored_source_item", undefined, { count: result.changes });
+    return { ok: true, removed: result.changes };
   });
   app.get("/api/v1/scans/:id/snapshot", { preHandler: auth }, async (req: any, reply) => {
     const snapshot = db.prepare("SELECT path FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.id) as any;
@@ -1247,12 +1334,14 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
   app.get("/api/v1/settings", { preHandler: auth }, async () => {
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
+    const reconciliation = setting("reconciliation", { autoReopenFromWhiteboard: false });
     const google = setting("google_calendar", { clientId: "", calendarId: "primary" });
     const camera = await cameraStatus();
     const calibration = db.prepare("SELECT quad,settings,updated_at FROM camera_calibration ORDER BY updated_at DESC LIMIT 1").get() as any;
     const automation = db.prepare("SELECT * FROM automation_schedule WHERE id='default'").get() as any;
     return {
-      general, storage, google: { ...google, configured: credentialConfigured("google_calendar") },
+      general, storage, reconciliation, google: { ...google, configured: credentialConfigured("google_calendar") },
+      ignoredItems: db.prepare("SELECT id,normalized_text,reason,created_at,expires_at FROM ignored_source_items WHERE expires_at>? ORDER BY created_at DESC").all(now()),
       camera: { ...camera, configured: credentialConfigured("eufy"), encryptionAvailable: encryptionAvailable(), devices: await adapter.listDevices() },
       calibration: calibration ? { quad: JSON.parse(calibration.quad), settings: JSON.parse(calibration.settings), updatedAt: calibration.updated_at } : null,
       ai: { configured: credentialConfigured("ai_provider"), encryptionAvailable: encryptionAvailable(), ...setting("ai_provider", { baseUrl: "", model: "" }) },
@@ -1273,6 +1362,12 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const storage = { scanRetentionDays: Math.max(1, Number(b?.scanRetentionDays || 90)), auditRetentionDays: Math.max(1, Number(b?.auditRetentionDays || 365)) };
     saveSetting("storage", storage);
     return { storage };
+  });
+  app.patch("/api/v1/settings/reconciliation", { preHandler: [auth, csrf] }, async (req: any) => {
+    const reconciliation = { autoReopenFromWhiteboard: (req.body as any)?.autoReopenFromWhiteboard === true };
+    saveSetting("reconciliation", reconciliation);
+    audit("update", "settings", "reconciliation", reconciliation);
+    return { reconciliation };
   });
   app.get("/api/v1/settings/storage/status", { preHandler: auth }, async () => ({
     database: { configured: true, bytes: fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0 },
