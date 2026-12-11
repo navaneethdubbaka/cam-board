@@ -12,8 +12,8 @@ describe('vision result parsing', () => {
 
     expect(parsed.coercedItemCount).toBe(1);
     expect(parsed.result.detected_items).toHaveLength(2);
-    expect(parsed.result.detected_items[0]).toMatchObject({ item_type: 'note', confidence: 0.5, priority: 'normal', due: null });
-    expect(parsed.result.detected_items[0].ambiguities).toEqual(expect.arrayContaining(["item_type 'heading' coerced to note", "priority 'immediate' coerced to normal", 'unparseable due replaced with null']));
+    expect(parsed.result.detected_items[0]).toMatchObject({ item_type: 'note', confidence: 0.5, priority: 'normal', due: 'next Friday' });
+    expect(parsed.result.detected_items[0].ambiguities).toEqual(expect.arrayContaining(["item_type 'heading' coerced to note", "priority 'immediate' coerced to normal"]));
     expect(parsed.result.detected_items[1]).toMatchObject({ item_type: 'task', priority: 'high' });
   });
 });

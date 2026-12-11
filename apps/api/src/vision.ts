@@ -17,15 +17,6 @@ function quoted(value: unknown): string {
   return typeof value === 'string' ? `'${value}'` : JSON.stringify(value);
 }
 
-function validExplicitDate(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  const text = value.trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(text);
-  if (!match || Number.isNaN(Date.parse(text))) return false;
-  const date = new Date(`${match[1]}-${match[2]}-${match[3]}T00:00:00.000Z`);
-  return date.getUTCFullYear() === Number(match[1]) && date.getUTCMonth() + 1 === Number(match[2]) && date.getUTCDate() === Number(match[3]);
-}
-
 function coerceItem(value: unknown): { item: DetectedItem; coercedItemType: boolean } {
   const source = record(value);
   const ambiguities = Array.isArray(source?.ambiguities) ? source.ambiguities.filter((x): x is string => typeof x === 'string') : [];
@@ -50,8 +41,8 @@ function coerceItem(value: unknown): { item: DetectedItem; coercedItemType: bool
   const dateField = (name: 'due' | 'explicit_date_time') => {
     const supplied = source?.[name];
     if (supplied === undefined || supplied === null) return null;
-    if (validExplicitDate(supplied)) return supplied.trim();
-    note(`unparseable ${name} replaced with null`);
+    if (typeof supplied === 'string' && supplied.trim()) return supplied.trim();
+    note(`invalid ${name} replaced with null`);
     return null;
   };
 

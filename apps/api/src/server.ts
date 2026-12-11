@@ -21,12 +21,14 @@ import {
   normalize,
   similarity,
   encrypt,
+  decrypt,
   resolveStoragePaths,
 } from "./lib.js";
 import { DemoUploadAdapter, type CameraAdapter } from "./camera.js";
 import { Scheduler } from "./scheduler.js";
 import { taskCreateSchema } from "@cam-board/shared";
 import { parseVisionResult } from "./vision.js";
+import { cleanTitle, resolveTemporal } from "./temporal.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dataDir = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -133,6 +135,35 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       db.exec("ROLLBACK");
       throw e;
     }
+  }
+  function setting<T>(key: string, fallback: T): T {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key=?").get(key) as any;
+    if (!row) return fallback;
+    try { return JSON.parse(row.value) as T; } catch { return fallback; }
+  }
+  function saveSetting(key: string, value: unknown) {
+    db.prepare("INSERT INTO app_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+      .run(key, JSON.stringify(value), now());
+  }
+  function encryptionAvailable() {
+    try {
+      // Validate shape without persisting or exposing the key.
+      encrypt("");
+      return true;
+    } catch { return false; }
+  }
+  function credentialConfigured(kind: string) {
+    return !!db.prepare("SELECT 1 FROM encrypted_credentials WHERE kind=?").get(kind);
+  }
+  function storeCredential(kind: string, value: unknown) {
+    const sealed = encrypt(JSON.stringify(value));
+    db.prepare("INSERT INTO encrypted_credentials VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind) DO UPDATE SET ciphertext=excluded.ciphertext,iv=excluded.iv,tag=excluded.tag,updated_at=excluded.updated_at")
+      .run(id(), kind, sealed.ciphertext, sealed.iv, sealed.tag, now(), now());
+  }
+  async function cameraStatus() {
+    const saved = db.prepare("SELECT status,device_id,last_error FROM camera_connections ORDER BY updated_at DESC LIMIT 1").get() as any;
+    if (saved) return { status: saved.status, detail: saved.last_error || undefined, deviceId: saved.device_id || undefined };
+    return adapter.status();
   }
   app.get("/api/v1/health", async () => ({
     ok: true,
@@ -254,6 +285,14 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       sql += " AND (title LIKE ? OR description LIKE ?)";
       p.push(`%${q.q}%`, `%${q.q}%`);
     }
+    if (q.source && ["whiteboard", "manual", "hermes"].includes(q.source)) {
+      sql += " AND source=?";
+      p.push(q.source);
+    }
+    if (q.priority && ["low", "normal", "high", "urgent"].includes(q.priority)) {
+      sql += " AND priority=?";
+      p.push(q.priority);
+    }
     sql +=
       " ORDER BY " +
       (["due_at", "created_at", "updated_at", "priority", "title"].includes(
@@ -275,6 +314,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       ...t,
       completed: !!t.completed,
       manualEdited: !!t.manual_edited,
+      inferred: !!t.temporal_inferred,
       tags: JSON.parse(t.tags || "[]"),
       subtasks: JSON.parse(t.subtasks || "[]"),
     };
@@ -447,6 +487,10 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
     }
   }
   async function processScan(scanId: string, filePath: string) {
+    // Capture time belongs to the scan job. It is deliberately read once rather than
+    // taking a fresh server "now" while the vision provider is responding.
+    const captureAt = (db.prepare("SELECT created_at FROM scan_jobs WHERE id=?").get(scanId) as any)?.created_at || now();
+    const timezone = (db.prepare("SELECT timezone FROM automation_schedule WHERE id='default'").get() as any)?.timezone || "Asia/Kolkata";
     const step = (x: string) => {
       progress.set(scanId, x);
       db.prepare("UPDATE scan_jobs SET progress=? WHERE id=?").run(x, scanId);
@@ -481,7 +525,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter } = {}) {
       const image = fs.readFileSync(filePath).toString("base64");
       const prompt = `Return JSON only. The top-level object MUST include detected_items as an array. Use this shape: {scan_id,image_quality:{score,issues},detected_items:[{original_text,normalized_title,description,item_type,explicit_date_time,due,estimated_duration_minutes,priority,completed,confidence,bbox,ambiguities,suggested_actions}]}. scan_id=${scanId}
 
-item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown. Headings, titles, separators, arrows and group labels MUST be note. Anything already done or crossed out MUST still be task with completed: true. Dates and times MUST be null when they are not written on the whiteboard. Do not infer dates or times. Use ISO-8601 only for explicitly written dates/times; otherwise use null.`;
+item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown. Headings, titles, separators, arrows and group labels MUST be note. Anything already done or crossed out MUST still be task with completed: true. Extract every written temporal expression separately from normalized_title: normalized_title must contain only the clean actionable title, while explicit_date_time contains the exact raw temporal phrase (for example "Friday 4pm", "by 20th", "tomorrow", "daily 9:30am"). For deadline wording beginning with "by", also put the raw phrase in due. Do not normalize, calculate, or convert dates/times to ISO. Do not invent a date or time: use null when no temporal words are written. A line marked MEETING is a calendar_event; daily/every day remains in explicit_date_time.`;
       let parsed: any;
       let lastError: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -560,9 +604,13 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           now(),
         );
         for (const item of parsed.detected_items) {
-          if (item.item_type !== "task" && item.item_type !== "reminder")
+          if (item.item_type !== "task" && item.item_type !== "reminder" && item.item_type !== "calendar_event")
             continue;
-          const norm = normalize(item.normalized_title);
+          const temporalPhrase = item.explicit_date_time || item.due || null;
+          const temporal = resolveTemporal(temporalPhrase, captureAt, timezone);
+          const ambiguities = [...item.ambiguities, ...(temporal.ambiguity ? [temporal.ambiguity] : [])];
+          const title = cleanTitle(item.normalized_title, temporalPhrase, item.item_type);
+          const norm = normalize(title);
           if (
             db
               .prepare(
@@ -573,12 +621,12 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
             continue;
           const candidate = db
             .prepare(
-              "SELECT w.*,m.task_id,t.manual_edited,t.completed FROM whiteboard_items w LEFT JOIN source_mappings m ON m.whiteboard_item_id=w.id LEFT JOIN tasks t ON t.id=m.task_id WHERE w.normalized_text=? ORDER BY w.created_at DESC LIMIT 1",
+              "SELECT w.*,m.task_id,t.manual_edited,t.completed FROM whiteboard_items w JOIN source_mappings m ON m.whiteboard_item_id=w.id LEFT JOIN tasks t ON t.id=m.task_id WHERE w.normalized_text=? ORDER BY w.created_at DESC LIMIT 1",
             )
             .get(norm) as any;
           const wid = id();
           db.prepare(
-            "INSERT INTO whiteboard_items VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO whiteboard_items (id,scan_id,original_text,normalized_text,bbox,confidence,status,temporal_phrase,resolved_due_at,resolved_scheduled_at,temporal_timezone,temporal_inferred,ambiguities,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           ).run(
             wid,
             scanId,
@@ -587,18 +635,45 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
             JSON.stringify(item.bbox || null),
             item.confidence,
             "seen",
+            temporal.temporalPhrase,
+            temporal.dueAt,
+            temporal.scheduledAt,
+            temporal.timezone,
+            temporal.inferred ? 1 : 0,
+            JSON.stringify(ambiguities),
             now(),
           );
+          if (item.item_type === "calendar_event") {
+            if (!temporal.scheduledAt) {
+              db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(id(), scanId, "calendar_event_without_start", JSON.stringify({ item, temporal, ambiguities }), "pending", now(), null);
+              continue;
+            }
+            const duration = item.estimated_duration_minutes || Number(process.env.CALENDAR_DEFAULT_DURATION_MINUTES || "30");
+            const inferred = temporal.inferred || !item.estimated_duration_minutes;
+            const endAt = new Date(new Date(temporal.scheduledAt).getTime() + duration * 60_000).toISOString();
+            const existing = db.prepare("SELECT id FROM calendar_events WHERE lower(title)=lower(?) ORDER BY updated_at DESC LIMIT 1").get(title) as any;
+            if (existing && item.confidence >= 0.85) {
+              db.prepare("UPDATE calendar_events SET description=?,start_at=?,end_at=?,rrule=?,temporal_phrase=?,temporal_timezone=?,temporal_inferred=?,updated_at=? WHERE id=?").run(item.description || "", temporal.scheduledAt, endAt, temporal.rrule, temporal.temporalPhrase, temporal.timezone, inferred ? 1 : 0, now(), existing.id);
+            } else if (!existing && item.confidence >= 0.85) {
+              db.prepare("INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,category_id,rrule,task_id,temporal_phrase,temporal_timezone,temporal_inferred,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id(), title, item.description || "", temporal.scheduledAt, endAt, 0, null, temporal.rrule, null, temporal.temporalPhrase, temporal.timezone, inferred ? 1 : 0, now(), now());
+            } else {
+              db.prepare("INSERT INTO review_queue VALUES (?,?,?,?,?,?,?)").run(id(), scanId, "low_confidence", JSON.stringify({ item, temporal, ambiguities }), "pending", now(), null);
+            }
+            continue;
+          }
           if (candidate?.task_id) {
             if (candidate.manual_edited) {
               if (item.completed && !candidate.completed)
                 db.prepare(
                   "UPDATE tasks SET completed=1,updated_at=? WHERE id=?",
                 ).run(now(), candidate.task_id);
-            } else if (item.confidence >= 0.85)
+            } else if (item.confidence >= 0.85) {
+              // A clean title with a changed high-confidence date is an update, not a new task.
+              db.prepare("UPDATE tasks SET title=?,description=?,priority=?,completed=?,due_at=?,scheduled_at=?,temporal_phrase=?,temporal_timezone=?,temporal_inferred=?,updated_at=? WHERE id=?").run(title, item.description || "", item.priority || "normal", item.completed ? 1 : 0, temporal.dueAt, temporal.scheduledAt, temporal.temporalPhrase, temporal.timezone, temporal.inferred ? 1 : 0, now(), candidate.task_id);
               db.prepare(
                 "UPDATE source_mappings SET last_seen_scan_id=?,updated_at=? WHERE whiteboard_item_id=?",
               ).run(scanId, now(), candidate.id);
+            }
             continue;
           }
           const near = db
@@ -632,15 +707,19 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           if (item.confidence >= 0.85) {
             const tid = id();
             db.prepare(
-              "INSERT INTO tasks (id,title,description,source,priority,completed,due_at,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              "INSERT INTO tasks (id,title,description,source,priority,completed,due_at,scheduled_at,temporal_phrase,temporal_timezone,temporal_inferred,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             ).run(
               tid,
-              item.normalized_title,
+              title,
               item.description || "",
               "whiteboard",
               item.priority || "normal",
               item.completed ? 1 : 0,
-              item.due || null,
+              temporal.dueAt,
+              temporal.scheduledAt,
+              temporal.temporalPhrase,
+              temporal.timezone,
+              temporal.inferred ? 1 : 0,
               "[]",
               "[]",
               0,
@@ -721,9 +800,11 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     },
   );
   app.get("/api/v1/scans", { preHandler: auth }, async () => ({
-    scans: db
-      .prepare("SELECT * FROM scan_jobs ORDER BY created_at DESC LIMIT 100")
-      .all(),
+    scans: db.prepare(`SELECT s.*, r.coerced_items,
+      (SELECT count(*) FROM whiteboard_items w WHERE w.scan_id=s.id) AS item_count,
+      EXISTS(SELECT 1 FROM camera_snapshots cs WHERE cs.scan_id=s.id) AS has_snapshot
+      FROM scan_jobs s LEFT JOIN scan_results r ON r.scan_id=s.id
+      ORDER BY s.created_at DESC LIMIT 100`).all(),
   }));
   app.get(
     "/api/v1/scans/:id",
@@ -733,8 +814,14 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         .prepare(
           "SELECT scan_jobs.*,scan_results.coerced_items FROM scan_jobs LEFT JOIN scan_results ON scan_results.scan_id=scan_jobs.id WHERE scan_jobs.id=?",
         )
-        .get(req.params.id);
-      return s || reply.code(404).send({ error: "not found" });
+        .get(req.params.id) as any;
+      if (!s) return reply.code(404).send({ error: "not found" });
+      const items = (db.prepare("SELECT * FROM whiteboard_items WHERE scan_id=? ORDER BY created_at,id").all(req.params.id) as any[]).map((item) => ({
+        ...item,
+        inferred: !!item.temporal_inferred,
+        ambiguities: JSON.parse(item.ambiguities || "[]"),
+      }));
+      return { ...s, items };
     },
   );
   app.get(
@@ -770,9 +857,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
       req.raw.on("close", () => clearInterval(timer));
     },
   );
-  app.get("/api/v1/camera/status", { preHandler: auth }, async () =>
-    adapter.status(),
-  );
+  app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
   app.get("/api/v1/dashboard", { preHandler: auth }, async () => ({
     counts: {
       pending: (
@@ -802,13 +887,21 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           .get() as any
       ).c,
     },
-    camera: await adapter.status(),
+    camera: await cameraStatus(),
     lastScan: db
       .prepare("SELECT * FROM scan_jobs ORDER BY created_at DESC LIMIT 1")
       .get(),
+    nextEvent: db
+      .prepare("SELECT * FROM calendar_events WHERE start_at>=? ORDER BY start_at LIMIT 1")
+      .get(now()),
+    nextScheduledScan: (db.prepare("SELECT next_run_at FROM automation_schedule WHERE id='default'").get() as any)?.next_run_at || null,
+    today: db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL AND completed=0 AND due_at>=? AND due_at<? ORDER BY due_at").all(
+      new Date(new Date().setHours(0, 0, 0, 0)).toISOString(),
+      new Date(new Date().setHours(24, 0, 0, 0)).toISOString(),
+    ).map(taskOut),
   }));
   app.get("/api/v1/calendar/events", { preHandler: auth }, async () => ({
-    events: db.prepare("SELECT * FROM calendar_events").all(),
+    events: (db.prepare("SELECT * FROM calendar_events").all() as any[]).map((event) => ({ ...event, inferred: !!event.temporal_inferred })),
   }));
   app.post(
     "/api/v1/calendar/events",
@@ -821,7 +914,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
           .send({ error: "title, startAt, endAt required" });
       const eid = id();
       db.prepare(
-        "INSERT INTO calendar_events VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,category_id,rrule,task_id,temporal_phrase,temporal_timezone,temporal_inferred,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       ).run(
         eid,
         b.title,
@@ -832,6 +925,9 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
         b.categoryId || null,
         b.rrule || null,
         b.taskId || null,
+        null,
+        null,
+        0,
         now(),
         now(),
       );
@@ -869,16 +965,192 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     ].join("\r\n");
     return reply.type("text/calendar").send(body);
   });
+  app.get("/api/v1/review", { preHandler: auth }, async () => ({
+    items: (db.prepare("SELECT * FROM review_queue WHERE status='pending' ORDER BY created_at DESC").all() as any[]).map((row) => {
+      let payload: any = {};
+      try { payload = JSON.parse(row.payload); } catch { /* malformed legacy payload stays inspectable */ }
+      const task = payload.taskId ? db.prepare("SELECT id,title FROM tasks WHERE id=?").get(payload.taskId) : null;
+      return { ...row, payload, matchedTask: task || null, similarity: payload.similarity ?? null };
+    }),
+  }));
+  app.post("/api/v1/review/:id/:action", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const action = req.params.action;
+    if (action !== "approve" && action !== "reject") return reply.code(400).send({ error: "action must be approve or reject" });
+    const row = db.prepare("SELECT * FROM review_queue WHERE id=? AND status='pending'").get(req.params.id) as any;
+    if (!row) return reply.code(404).send({ error: "pending review item not found" });
+    let payload: any = {};
+    try { payload = JSON.parse(row.payload); } catch { return reply.code(400).send({ error: "review item payload is invalid" }); }
+    if (action === "approve") {
+      const item = payload.item || payload;
+      if (payload.taskId) {
+        const title = item.normalized_title || item.original_text;
+        const wb = title && db.prepare("SELECT id FROM whiteboard_items WHERE scan_id=? AND normalized_text=? ORDER BY created_at DESC LIMIT 1").get(row.scan_id, normalize(title)) as any;
+        if (wb) db.prepare("INSERT OR IGNORE INTO source_mappings VALUES (?,?,?,?,?,?)").run(id(), wb.id, payload.taskId, row.scan_id, now(), now());
+      } else if (item?.item_type === "calendar_event" && payload.temporal?.scheduledAt) {
+        const start = payload.temporal.scheduledAt;
+        const duration = Number(item.estimated_duration_minutes || 30);
+        db.prepare("INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,category_id,rrule,task_id,temporal_phrase,temporal_timezone,temporal_inferred,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+          id(), item.normalized_title || item.original_text, item.description || "", start,
+          new Date(Date.parse(start) + duration * 60_000).toISOString(), 0, null, payload.temporal.rrule || null, null,
+          payload.temporal.temporalPhrase || null, payload.temporal.timezone || null, payload.temporal.inferred ? 1 : 0, now(), now(),
+        );
+      } else if (item?.normalized_title || item?.original_text) {
+        const tid = id();
+        db.prepare("INSERT INTO tasks (id,title,description,source,priority,completed,due_at,scheduled_at,temporal_phrase,temporal_timezone,temporal_inferred,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+          tid, item.normalized_title || item.original_text, item.description || "", "whiteboard", item.priority || "normal", item.completed ? 1 : 0,
+          payload.temporal?.dueAt || null, payload.temporal?.scheduledAt || null, payload.temporal?.temporalPhrase || null,
+          payload.temporal?.timezone || null, payload.temporal?.inferred ? 1 : 0, "[]", "[]", 0, now(), now(),
+        );
+      }
+    } else {
+      const item = payload.item || payload;
+      const title = item?.normalized_title || item?.original_text;
+      if (title) db.prepare("INSERT OR IGNORE INTO ignored_source_items VALUES (?,?,?,?)").run(id(), normalize(title), "review rejected", now());
+    }
+    db.prepare("UPDATE review_queue SET status=?,resolved_at=? WHERE id=?").run(action === "approve" ? "approved" : "rejected", now(), row.id);
+    audit(action + "_review", "review", row.id);
+    return { ok: true };
+  });
+  app.get("/api/v1/scans/:id/snapshot", { preHandler: auth }, async (req: any, reply) => {
+    const snapshot = db.prepare("SELECT path FROM camera_snapshots WHERE scan_id=? ORDER BY created_at DESC LIMIT 1").get(req.params.id) as any;
+    if (!snapshot || !fs.existsSync(snapshot.path)) return reply.code(404).send({ error: "snapshot not found" });
+    const ext = path.extname(snapshot.path).toLowerCase();
+    return reply.type(ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg").send(fs.createReadStream(snapshot.path));
+  });
+  app.get("/api/v1/settings", { preHandler: auth }, async () => {
+    const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
+    const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
+    const google = setting("google_calendar", { clientId: "", calendarId: "primary" });
+    const camera = db.prepare("SELECT adapter,status,device_id,last_error,updated_at FROM camera_connections ORDER BY updated_at DESC LIMIT 1").get() as any;
+    const calibration = db.prepare("SELECT quad,settings,updated_at FROM camera_calibration ORDER BY updated_at DESC LIMIT 1").get() as any;
+    const automation = db.prepare("SELECT * FROM automation_schedule WHERE id='default'").get() as any;
+    return {
+      general, storage, google: { ...google, configured: credentialConfigured("google_calendar") },
+      camera: { ...(camera || { status: "not_configured" }), configured: credentialConfigured("eufy"), encryptionAvailable: encryptionAvailable(), devices: [] },
+      calibration: calibration ? { quad: JSON.parse(calibration.quad), settings: JSON.parse(calibration.settings), updatedAt: calibration.updated_at } : null,
+      ai: { configured: credentialConfigured("ai_provider"), encryptionAvailable: encryptionAvailable(), ...setting("ai_provider", { baseUrl: "", model: "" }) },
+      automation: automation ? { ...automation, enabled: !!automation.enabled, weekdays: JSON.parse(automation.weekdays || "[]") } : null,
+    };
+  });
+  app.patch("/api/v1/settings/general", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!b?.appName || !b?.timezone || !Number.isFinite(Number(b.defaultEventDuration))) return reply.code(400).send({ error: "app name, timezone and default duration are required" });
+    const value = { appName: String(b.appName).slice(0, 100), timezone: String(b.timezone), theme: ["light", "dark", "system"].includes(b.theme) ? b.theme : "system", defaultEventDuration: Math.max(5, Math.min(480, Number(b.defaultEventDuration))) };
+    saveSetting("general", value);
+    audit("update", "settings", "general");
+    return { general: value };
+  });
+  app.patch("/api/v1/settings/storage", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    const storage = { scanRetentionDays: Math.max(1, Number(b?.scanRetentionDays || 90)), auditRetentionDays: Math.max(1, Number(b?.auditRetentionDays || 365)) };
+    saveSetting("storage", storage);
+    return { storage };
+  });
+  app.get("/api/v1/settings/storage/status", { preHandler: auth }, async () => ({
+    database: { configured: true, bytes: fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0 },
+    backups: { available: false, reason: "No backup job has written a status record yet." },
+  }));
+  app.get("/api/v1/tasks/export", { preHandler: auth }, async (_req: any, reply) => {
+    const esc = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
+    const rows = (db.prepare("SELECT title,description,source,priority,completed,due_at,tags,created_at,updated_at FROM tasks WHERE deleted_at IS NULL ORDER BY created_at DESC").all() as any[]);
+    const csv = ["title,description,source,priority,completed,due_at,tags,created_at,updated_at", ...rows.map((r) => [r.title, r.description, r.source, r.priority, !!r.completed, r.due_at, r.tags, r.created_at, r.updated_at].map(esc).join(","))].join("\n");
+    return reply.header("Content-Disposition", "attachment; filename=cam-board-tasks.csv").type("text/csv; charset=utf-8").send(csv);
+  });
+  app.patch("/api/v1/automation", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    const interval = Math.max(5, Math.min(1440, Number(b?.intervalMinutes || 30)));
+    const weekdays = Array.isArray(b?.weekdays) ? b.weekdays.filter((n: unknown) => Number.isInteger(n) && Number(n) >= 1 && Number(n) <= 7) : [1, 2, 3, 4, 5, 6, 7];
+    db.prepare("UPDATE automation_schedule SET enabled=?,interval_minutes=?,active_start=?,active_end=?,weekdays=?,timezone=?,next_run_at=?,updated_at=? WHERE id='default'").run(
+      b?.enabled ? 1 : 0, interval, b?.activeStart || null, b?.activeEnd || null, JSON.stringify(weekdays), b?.timezone || "Asia/Kolkata", b?.enabled ? new Date(Date.now() + interval * 60_000).toISOString() : null, now(),
+    );
+    return { ok: true };
+  });
+  app.post("/api/v1/automation/scan-now", { preHandler: [auth, csrf] }, async (_req: any, reply) => reply.code(409).send({ error: "Live camera capture is unavailable: this installation is in upload mode." }));
+  app.put("/api/v1/camera/calibration", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!Array.isArray(b?.quad) || b.quad.length !== 4 || !b.quad.every((p: any) => Number.isFinite(p?.x) && Number.isFinite(p?.y) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)) return reply.code(400).send({ error: "quad must contain four normalized corner points" });
+    db.prepare("INSERT INTO camera_calibration VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET quad=excluded.quad,settings=excluded.settings,updated_at=excluded.updated_at").run("default", JSON.stringify(b.quad), JSON.stringify(b.settings || {}), now(), now());
+    return { ok: true };
+  });
+  app.post("/api/v1/camera/connect", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!b?.email || !b?.password || !b?.countryCode) return reply.code(400).send({ error: "email, password and country code are required" });
+    if (!encryptionAvailable()) return reply.code(409).send({ error: "CAM_BOARD_ENCRYPTION_KEY is not configured; credentials will not be stored." });
+    storeCredential("eufy", { email: String(b.email), password: String(b.password), countryCode: String(b.countryCode) });
+    db.prepare("INSERT INTO camera_connections VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,last_error=excluded.last_error,updated_at=excluded.updated_at").run("eufy", "eufy", "unsupported", null, "The Eufy client integration is not installed on this server.", now(), now());
+    return reply.code(501).send({ error: "Eufy connection is not available because eufy-security-client is not installed. Credentials were encrypted and saved; no connection was claimed." });
+  });
+  app.post("/api/v1/camera/challenge", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    if (!String((req.body as any)?.code || "").trim()) return reply.code(400).send({ error: "2FA code is required" });
+    return reply.code(501).send({ error: "2FA is unavailable until the Eufy client integration is installed." });
+  });
+  app.delete("/api/v1/camera/connect", { preHandler: [auth, csrf] }, async () => {
+    await adapter.disconnect();
+    db.prepare("DELETE FROM encrypted_credentials WHERE kind='eufy'").run();
+    db.prepare("DELETE FROM camera_connections WHERE id='eufy'").run();
+    return { ok: true };
+  });
+  app.put("/api/v1/settings/ai", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!b?.baseUrl || !b?.model) return reply.code(400).send({ error: "base URL and model are required" });
+    if (b.apiKey && !encryptionAvailable()) return reply.code(409).send({ error: "CAM_BOARD_ENCRYPTION_KEY is not configured; API key will not be stored." });
+    saveSetting("ai_provider", { baseUrl: String(b.baseUrl), model: String(b.model) });
+    if (b.apiKey) storeCredential("ai_provider", { apiKey: String(b.apiKey) });
+    return { configured: credentialConfigured("ai_provider") };
+  });
+  app.post("/api/v1/settings/ai/test", { preHandler: [auth, csrf] }, async (_req: any, reply) => {
+    const ai = setting<any>("ai_provider", { baseUrl: "", model: "" });
+    const record = db.prepare("SELECT ciphertext,iv,tag FROM encrypted_credentials WHERE kind='ai_provider'").get() as any;
+    if (!ai.baseUrl || !ai.model || !record) return reply.code(400).send({ error: "Save a base URL, model and API key before testing." });
+    try {
+      const secret = JSON.parse(decrypt(record));
+      const response = await fetch(String(ai.baseUrl).replace(/\/$/, "") + "/models", { headers: { Authorization: `Bearer ${secret.apiKey}` }, signal: AbortSignal.timeout(8000) });
+      if (!response.ok) return reply.code(502).send({ error: `Provider returned HTTP ${response.status}` });
+      return { ok: true };
+    } catch { return reply.code(502).send({ error: "Could not reach the AI provider with the saved configuration." }); }
+  });
+  app.put("/api/v1/settings/google-calendar", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!b?.clientId) return reply.code(400).send({ error: "client ID is required" });
+    if (b.clientSecret && !encryptionAvailable()) return reply.code(409).send({ error: "CAM_BOARD_ENCRYPTION_KEY is not configured; client secret will not be stored." });
+    saveSetting("google_calendar", { clientId: String(b.clientId), calendarId: String(b.calendarId || "primary") });
+    if (b.clientSecret) storeCredential("google_calendar", { clientSecret: String(b.clientSecret) });
+    return { ok: true };
+  });
+  app.post("/api/v1/security/change-password", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (typeof b?.newPassword !== "string" || b.newPassword.length < 12) return reply.code(400).send({ error: "new password must be at least 12 characters" });
+    const user = db.prepare("SELECT * FROM users WHERE id=?").get((req as any).session.user_id) as any;
+    if (!user || !(await argon2.verify(user.password_hash, String(b?.currentPassword || "")))) return reply.code(401).send({ error: "current password is incorrect" });
+    db.prepare("UPDATE users SET password_hash=?,updated_at=? WHERE id=?").run(await argon2.hash(b.newPassword, { type: argon2.argon2id }), now(), user.id);
+    return { ok: true };
+  });
+  app.post("/api/v1/security/logout-all", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    db.prepare("DELETE FROM sessions WHERE user_id=?").run((req as any).session.user_id);
+    reply.clearCookie("cb_session", { path: "/" });
+    return { ok: true };
+  });
+  app.get("/api/v1/security/tokens", { preHandler: auth }, async () => ({ tokens: db.prepare("SELECT id,name,scopes,expires_at,created_at,revoked_at FROM api_tokens ORDER BY created_at DESC").all() }));
+  app.post("/api/v1/security/tokens", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (!b?.name) return reply.code(400).send({ error: "token name is required" });
+    const token = "cb_" + crypto.randomBytes(32).toString("base64url");
+    const tokenId = id();
+    db.prepare("INSERT INTO api_tokens VALUES (?,?,?,?,?,?,?)").run(tokenId, String(b.name).slice(0, 100), crypto.createHash("sha256").update(token).digest("hex"), JSON.stringify(["api"]), null, null, now());
+    return reply.code(201).send({ token: { id: tokenId, name: b.name, value: token } });
+  });
+  app.delete("/api/v1/security/tokens/:id", { preHandler: [auth, csrf] }, async (req: any) => {
+    db.prepare("UPDATE api_tokens SET revoked_at=? WHERE id=?").run(now(), req.params.id);
+    return { ok: true };
+  });
   app.post(
     "/api/v1/settings/credentials",
     { preHandler: [auth, csrf] },
     async (req: any, reply) => {
       const b = req.body as any;
       try {
-        const v = encrypt(JSON.stringify(b?.value || {}));
-        db.prepare(
-          "INSERT INTO encrypted_credentials VALUES (?,?,?,?,?,?,?) ON CONFLICT(kind) DO UPDATE SET ciphertext=excluded.ciphertext,iv=excluded.iv,tag=excluded.tag,updated_at=excluded.updated_at",
-        ).run(id(), b.kind, v.ciphertext, v.iv, v.tag, now(), now());
+        if (!b?.kind || typeof b.kind !== "string") return reply.code(400).send({ error: "credential kind is required" });
+        storeCredential(b.kind, b?.value || {});
         audit("credential_store", "credential", b.kind);
         return { ok: true };
       } catch (e) {
