@@ -64,6 +64,51 @@ describe("Google Calendar OAuth and sync", () => {
     expect(mapping.google_event_id).toBe("google-event-1"); expect((db.prepare("SELECT count(*) AS count FROM google_event_mappings").get() as any).count).toBe(1);
   });
 
+  it("puts undated tasks on their capture day, then moves the mapped event when due", async () => {
+    process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
+    const requests: { url: string; method: string; body?: string }[] = [];
+    const { app, db, headers } = setup((async (url: string, init?: RequestInit) => {
+      requests.push({ url, method: init?.method || "GET", body: typeof init?.body === "string" ? init.body : undefined });
+      return init?.method === "POST" ? response({ id: "undated-google-event" }) : response({});
+    }) as typeof fetch);
+    encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
+    // 00:30 on 2 December in Kolkata: it must not be placed on 1 December UTC.
+    const createdAt = "2026-12-01T19:00:00.000Z";
+    db.prepare("INSERT INTO tasks (id,title,description,source,priority,completed,due_at,scheduled_at,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run("undated", "Capture day task", "", "manual", "normal", 0, null, null, "[]", "[]", 1, createdAt, createdAt);
+
+    const first = (await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).json() as any;
+    const firstPayload = JSON.parse(requests.find((request) => request.method === "POST")!.body!);
+    expect(first).toMatchObject({ created: 1, updated: 0 });
+    expect(firstPayload).toMatchObject({ summary: "[Cam Board] Capture day task", start: { date: "2026-12-02" }, end: { date: "2026-12-03" } });
+    expect(firstPayload.description).toContain("Captured on: 2026-12-02");
+
+    const second = (await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).json() as any;
+    expect(second).toMatchObject({ created: 0, updated: 0, unchanged: 1 });
+    expect(requests.filter((request) => request.method === "POST")).toHaveLength(1);
+
+    db.prepare("UPDATE tasks SET due_at=?,updated_at=? WHERE id='undated'").run("2026-12-10T08:00:00.000Z", stamp());
+    const moved = (await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).json() as any;
+    const patch = JSON.parse(requests.find((request) => request.method === "PATCH")!.body!);
+    expect(moved).toMatchObject({ created: 0, updated: 1 });
+    expect(patch).toMatchObject({ summary: "Capture day task", start: { date: "2026-12-10" }, end: { date: "2026-12-11" } });
+    expect((db.prepare("SELECT google_event_id FROM google_event_mappings WHERE entity_type='task' AND entity_id='undated'").get() as any).google_event_id).toBe("undated-google-event");
+  });
+
+  it("removes undated mappings when the persisted setting is disabled", async () => {
+    process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
+    const requests: { method: string }[] = [];
+    const { app, db, headers } = setup((async (_url: string, init?: RequestInit) => { requests.push({ method: init?.method || "GET" }); return init?.method === "POST" ? response({ id: "event" }) : response({}); }) as typeof fetch);
+    encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
+    const at = "2026-12-02T00:00:00.000Z";
+    db.prepare("INSERT INTO tasks (id,title,description,source,priority,completed,due_at,scheduled_at,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run("undated", "Toggle task", "", "manual", "normal", 0, null, null, "[]", "[]", 1, at, at);
+    expect((await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).json()).toMatchObject({ created: 1 });
+    db.prepare("INSERT INTO app_settings (key,value,updated_at) VALUES ('google_calendar',?,?)").run(JSON.stringify({ pushUndatedTasks: false }), stamp());
+    expect((await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).json()).toMatchObject({ deleted: 1, created: 0 });
+    expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(1);
+    expect((db.prepare("SELECT count(*) AS count FROM google_event_mappings").get() as any).count).toBe(0);
+  });
+
   it("merges Google events into the calendar range and suppresses mapped local duplicates", async () => {
     process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
     const { app, db, headers } = setup((async (url: string) => {

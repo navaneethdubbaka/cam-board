@@ -28,6 +28,8 @@ https://cam-board.sterosoniclabs.com/api/v1/google/callback
 
 `PUBLIC_BASE_URL` controls that URI and defaults to `https://cam-board.sterosoniclabs.com`. The resolved value is also shown in Settings and `GET /api/v1/google/status`. Sign in and approve consent from Settings; that browser step requires the owner's Google account.
 
+Open, undated tasks are pushed by default as all-day events on their capture date in the configured General timezone. Their summaries use the documented `[Cam Board]` prefix so they remain distinct from explicit calendar events. This can be disabled with **Push undated tasks to Google Calendar** in Settings.
+
 ## Eufy and Cloudflare remaining work
 
 Phase A ships the `CameraAdapter`, mock adapter, demo uploader and an honest Eufy placeholder. It does **not** open a camera connection. To enable Eufy, install and inspect the exact supported `eufy-security-client` release, implement only verified APIs in `EufyAdapter`, configure encrypted credentials in Settings, select the actual device, and test wake/short-stream/rate limiting. No Cloudflare tunnel is created; after testing, the owner can create a tunnel that forwards to `http://127.0.0.1:8790` without exposing another port.

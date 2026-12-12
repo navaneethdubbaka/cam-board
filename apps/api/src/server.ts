@@ -42,6 +42,9 @@ const IGNORE_WINDOW_DAYS = 30;
 type App = ReturnType<typeof Fastify>;
 type GoogleTokens = { access_token: string; refresh_token: string; expiry: string; scope?: string; id_token?: string; account_email?: string | null };
 type GoogleFetch = typeof fetch;
+// Keep task-created all-day events visually distinct from events made directly
+// in Google Calendar or as explicit Cam Board calendar items.
+const GOOGLE_UNDATED_TASK_PREFIX = "[Cam Board]";
 export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOnBoot?: boolean; googleFetch?: GoogleFetch } = {}) {
   const db = opts.db || getDb(databasePath);
   migrate(db);
@@ -190,7 +193,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
     return JSON.parse(decrypt(record)) as T;
   }
   function googleConfig() {
-    const saved = setting<any>("google_calendar", { clientId: "", calendarId: "primary" });
+    const saved = setting<any>("google_calendar", { clientId: "", calendarId: "primary", pushUndatedTasks: true });
     let storedSecret = "";
     try { storedSecret = readCredential<{ clientSecret?: string }>("google_calendar")?.clientSecret || ""; } catch { /* unavailable encryption key is reported below */ }
     const clientId = process.env.GOOGLE_CLIENT_ID || saved.clientId || "";
@@ -335,13 +338,16 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
   function nextGoogleDate(date: string) { const d = new Date(`${date}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10); }
   function googleEventPayload(entityType: "task" | "calendar_event", row: any) {
     const general = setting<any>("general", { timezone: "Asia/Kolkata", defaultEventDuration: 30 });
-    const timezone = row.temporal_timezone || general.timezone || "Asia/Kolkata";
+    const undatedTask = entityType === "task" && !row.due_at;
+    // An undated task belongs to the capture day in the configured timezone,
+    // regardless of a timezone inferred from its source text.
+    const timezone = undatedTask ? (general.timezone || "Asia/Kolkata") : (row.temporal_timezone || general.timezone || "Asia/Kolkata");
     const hasWrittenTime = /\b(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|[01]?\d:[0-5]\d|noon)\b/i.test(row.temporal_phrase || "");
-    const timed = entityType === "calendar_event" ? !row.all_day : !!row.scheduled_at || hasWrittenTime;
-    const startAt = entityType === "calendar_event" ? row.start_at : (row.scheduled_at || row.due_at);
+    const timed = undatedTask ? false : entityType === "calendar_event" ? !row.all_day : !!row.scheduled_at || hasWrittenTime;
+    const startAt = entityType === "calendar_event" ? row.start_at : (undatedTask ? row.created_at : (row.scheduled_at || row.due_at));
     const endAt = entityType === "calendar_event" ? row.end_at : new Date(Date.parse(startAt) + Number(general.defaultEventDuration || 30) * 60_000).toISOString();
-    const description = [row.description || "", entityType === "task" ? `Cam Board task status: ${row.completed ? "completed" : "open"}` : ""].filter(Boolean).join("\n\n");
-    const event: any = { summary: row.title, description };
+    const description = [row.description || "", entityType === "task" ? `Cam Board task status: ${row.completed ? "completed" : "open"}` : "", undatedTask ? `Captured on: ${googleDate(row.created_at, timezone)}` : ""].filter(Boolean).join("\n\n");
+    const event: any = { summary: undatedTask ? `${GOOGLE_UNDATED_TASK_PREFIX} ${row.title}` : row.title, description };
     if (timed) { event.start = { dateTime: zonedDateTime(startAt, timezone), timeZone: timezone }; event.end = { dateTime: zonedDateTime(endAt, timezone), timeZone: timezone }; }
     else { const start = googleDate(startAt, timezone); event.start = { date: start }; event.end = { date: entityType === "calendar_event" ? googleDate(endAt, timezone) : nextGoogleDate(start) }; }
     return event;
@@ -350,8 +356,9 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
     const config = googleConfig();
     if (!config.configured) throw new Error(`Google client ID/secret not configured: ${config.missing.join(", ")}`);
     if (!credentialConfigured("google_calendar_tokens")) throw new Error("Google Calendar is not connected");
+    const pushUndatedTasks = setting<any>("google_calendar", { pushUndatedTasks: true }).pushUndatedTasks !== false;
     const desired = [
-      ...(db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL AND due_at IS NOT NULL").all() as any[]).map((row) => ({ entityType: "task" as const, row })),
+      ...(db.prepare("SELECT * FROM tasks WHERE deleted_at IS NULL AND completed=0 AND (due_at IS NOT NULL OR ?)").all(pushUndatedTasks ? 1 : 0) as any[]).map((row) => ({ entityType: "task" as const, row })),
       ...(db.prepare("SELECT * FROM calendar_events").all() as any[]).map((row) => ({ entityType: "calendar_event" as const, row })),
     ];
     const wanted = new Set(desired.map((item) => `${item.entityType}:${item.row.id}`));
@@ -1668,7 +1675,8 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
     const reconciliation = setting("reconciliation", { autoReopenFromWhiteboard: false });
-    const google = setting("google_calendar", { clientId: "", calendarId: "primary" });
+    const googleSaved = setting<any>("google_calendar", { clientId: "", calendarId: "primary", pushUndatedTasks: true });
+    const google = { ...googleSaved, pushUndatedTasks: googleSaved.pushUndatedTasks !== false };
     const googleConnection = await googleStatus();
     const camera = await cameraStatus();
     const calibration = db.prepare("SELECT quad,settings,updated_at FROM camera_calibration ORDER BY updated_at DESC LIMIT 1").get() as any;
@@ -1808,9 +1816,18 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const b = req.body as any;
     if (!b?.clientId) return reply.code(400).send({ error: "client ID is required" });
     if (b.clientSecret && !encryptionAvailable()) return reply.code(409).send({ error: "CAM_BOARD_ENCRYPTION_KEY is not configured; client secret will not be stored." });
-    saveSetting("google_calendar", { clientId: String(b.clientId), calendarId: String(b.calendarId || "primary") });
+    saveSetting("google_calendar", { clientId: String(b.clientId), calendarId: String(b.calendarId || "primary"), pushUndatedTasks: b.pushUndatedTasks !== false });
     if (b.clientSecret) storeCredential("google_calendar", { clientSecret: String(b.clientSecret) });
     return { ok: true };
+  });
+  app.patch("/api/v1/settings/google-calendar", { preHandler: [auth, csrf] }, async (req: any, reply) => {
+    const b = req.body as any;
+    if (typeof b?.pushUndatedTasks !== "boolean") return reply.code(400).send({ error: "pushUndatedTasks must be a boolean" });
+    const current = setting<any>("google_calendar", { clientId: "", calendarId: "primary", pushUndatedTasks: true });
+    const google = { ...current, pushUndatedTasks: b.pushUndatedTasks };
+    saveSetting("google_calendar", google);
+    queueGoogleSync();
+    return { google: { ...google, pushUndatedTasks: google.pushUndatedTasks !== false } };
   });
   app.post("/api/v1/security/change-password", { preHandler: [auth, csrf] }, async (req: any, reply) => {
     const b = req.body as any;
