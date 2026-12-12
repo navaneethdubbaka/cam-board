@@ -1749,7 +1749,29 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
   scheduler.start();
   app.addHook("onClose", async () => { scheduler.stop(); await adapter.stopStream().catch(() => undefined); });
   const web = path.resolve(root, "../web/dist");
-  if (fs.existsSync(web)) app.register(statik, { root: web, prefix: "/" });
+  if (fs.existsSync(web)) {
+    app.register(statik, { root: web, prefix: "/" });
+    app.setNotFoundHandler((req, reply) => {
+      const requestPath = new URL(req.raw.url || req.url, "http://localhost").pathname;
+      const accept = req.headers.accept || "";
+      const acceptsHtml = accept.split(",").some((entry) => {
+        const [mediaType, ...parameters] = entry.trim().toLowerCase().split(";");
+        const quality = parameters.find((parameter) => parameter.trim().startsWith("q="));
+        return quality?.trim() !== "q=0" && (mediaType === "text/html" || mediaType === "*/*");
+      });
+      const looksLikeAsset = requestPath.startsWith("/assets/") || path.posix.extname(requestPath) !== "";
+
+      if ((req.method === "GET" || req.method === "HEAD") && !requestPath.startsWith("/api/") && !looksLikeAsset && acceptsHtml) {
+        return reply.type("text/html; charset=utf-8").sendFile("index.html");
+      }
+
+      // Keep API 404s compatible with Fastify's default response, which callers depend on.
+      if (requestPath.startsWith("/api/")) {
+        return reply.code(404).send({ message: `Route ${req.method}:${req.url} not found`, error: "Not Found", statusCode: 404 });
+      }
+      return reply.code(404).type("text/plain; charset=utf-8").send("Not Found");
+    });
+  }
   return app;
 }
 if (
