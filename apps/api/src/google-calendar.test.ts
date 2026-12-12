@@ -63,6 +63,44 @@ describe("Google Calendar OAuth and sync", () => {
     expect(mapping.google_event_id).toBe("google-event-1"); expect((db.prepare("SELECT count(*) AS count FROM google_event_mappings").get() as any).count).toBe(1);
   });
 
+  it("merges Google events into the calendar range and suppresses mapped local duplicates", async () => {
+    process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
+    const { app, db, headers } = setup((async (url: string) => {
+      expect(url).toContain("timeMin=2026-12-01T00%3A00%3A00.000Z");
+      expect(url).toContain("timeMax=2027-02-01T00%3A00%3A00.000Z");
+      return response({ items: [
+        { id: "google-local", summary: "Cam Board event", organizer: { self: true, email: "owner@example.invalid" }, start: { dateTime: "2026-12-20T04:00:00Z" }, end: { dateTime: "2026-12-20T04:30:00Z" } },
+        { id: "verify", summary: "Verify google event", start: { date: "2026-12-20" }, end: { date: "2026-12-21" } },
+        { id: "bus", summary: "Bus to Visakhapatnam", start: { date: "2026-12-27" }, end: { date: "2026-12-28" } },
+      ] });
+    }) as typeof fetch);
+    encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
+    const at = stamp();
+    const insert = db.prepare("INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)");
+    insert.run("local-mapped", "Cam Board event", "", "2026-12-20T04:00:00Z", "2026-12-20T04:30:00Z", 0, at, at);
+    insert.run("local-only", "Local only", "", "2026-12-22T04:00:00Z", "2026-12-22T04:30:00Z", 0, at, at);
+    db.prepare("INSERT INTO google_event_mappings (id,entity_type,entity_id,google_event_id,fingerprint,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("mapping", "calendar_event", "local-mapped", "google-local", "fingerprint", at, at);
+    const reply = await app.inject({ method: "GET", url: "/api/v1/calendar/events?from=2026-12-01&to=2027-01-31", headers });
+    expect(reply.statusCode).toBe(200);
+    const result = reply.json() as any;
+    expect(result.error).toBeNull();
+    expect(result.events.map((event: any) => `${event.source}:${event.title}`).sort()).toEqual([
+      "google:Bus to Visakhapatnam", "google:Cam Board event", "google:Verify google event", "local:Local only",
+    ]);
+    expect(result.events.find((event: any) => event.title === "Verify google event").all_day).toBe(true);
+    const status = await app.inject({ method: "GET", url: "/api/v1/google/status" }).then((reply) => reply.json());
+    expect(status.account).toBe("owner@example.invalid");
+  });
+
+  it("returns local events and a non-fatal error when the Google pull fails", async () => {
+    process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
+    const { app, db, headers } = setup((async () => response({}, 502)) as typeof fetch);
+    encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
+    const at = stamp(); db.prepare("INSERT INTO calendar_events (id,title,description,start_at,end_at,all_day,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)").run("local", "Local only", "", "2026-12-20T04:00:00Z", "2026-12-20T04:30:00Z", 0, at, at);
+    const result = (await app.inject({ method: "GET", url: "/api/v1/calendar/events?from=2026-12-01&to=2027-01-31", headers })).json() as any;
+    expect(result.events).toHaveLength(1); expect(result.events[0].source).toBe("local"); expect(result.error).toBe("Google Calendar pull returned HTTP 502");
+  });
+
   it("disconnect removes the encrypted OAuth credential", async () => {
     process.env.CAM_BOARD_ENCRYPTION_KEY = key; const { app, db, headers } = setup((async () => response({})) as typeof fetch);
     encrypted(db, "google_calendar_tokens", { access_token: "access", refresh_token: "refresh", expiry: new Date().toISOString() });

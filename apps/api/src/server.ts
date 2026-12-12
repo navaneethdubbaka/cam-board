@@ -40,7 +40,7 @@ const preprocessWorker = path.resolve(root, "../../scripts/preprocess.py");
 const execFileAsync = promisify(execFile);
 const IGNORE_WINDOW_DAYS = 30;
 type App = ReturnType<typeof Fastify>;
-type GoogleTokens = { access_token: string; refresh_token: string; expiry: string; scope?: string; account_email?: string | null };
+type GoogleTokens = { access_token: string; refresh_token: string; expiry: string; scope?: string; id_token?: string; account_email?: string | null };
 type GoogleFetch = typeof fetch;
 export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOnBoot?: boolean; googleFetch?: GoogleFetch } = {}) {
   const db = opts.db || getDb(databasePath);
@@ -200,10 +200,41 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
     if (!clientSecret) missing.push("GOOGLE_CLIENT_SECRET");
     return { clientId, clientSecret, calendarId: String(saved.calendarId || "primary"), missing, configured: missing.length === 0 };
   }
-  function googleStatus() {
+  function emailFromIdToken(idToken: unknown) {
+    if (typeof idToken !== "string") return null;
+    try {
+      const payload = JSON.parse(Buffer.from(idToken.split(".")[1] || "", "base64url").toString("utf8"));
+      return typeof payload.email === "string" && payload.email ? payload.email : null;
+    } catch { return null; }
+  }
+  async function googleAccountEmail(accessToken: string, idToken?: string) {
+    const fromIdToken = emailFromIdToken(idToken);
+    if (fromIdToken) return fromIdToken;
+    // This does not request an additional OAuth scope. Some Google grants allow userinfo
+    // with the calendar access token; when they do not, the optional ID token above is used.
+    try {
+      const response = await googleFetch("https://openidconnect.googleapis.com/v1/userinfo", {
+        headers: { authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) return null;
+      const profile = await response.json() as any;
+      return typeof profile?.email === "string" && profile.email ? profile.email : null;
+    } catch { return null; }
+  }
+  async function googleStatus() {
     const config = googleConfig();
     let token: GoogleTokens | null = null;
     try { token = readCredential<GoogleTokens>("google_calendar_tokens"); } catch { /* never expose encrypted credential errors or data */ }
+    if (token && !token.account_email) {
+      try {
+        const active = await googleAccessToken();
+        const account = await googleAccountEmail(active.access_token, active.id_token);
+        if (account) {
+          token = { ...active, account_email: account };
+          storeCredential("google_calendar_tokens", token);
+        }
+      } catch { /* account discovery is optional and must not make status fail */ }
+    }
     const status = setting<any>("google_calendar_status", { lastSyncAt: null, lastError: null });
     return {
       configured: config.configured,
@@ -332,15 +363,46 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
       saveGoogleStatus(null, now()); return summary;
     } catch (error) { const message = error instanceof Error ? error.message : "Google Calendar sync failed"; saveGoogleStatus(message); throw error; }
   }
-  async function pullGoogleEvents() {
+  function defaultGooglePullRange() {
+    return {
+      from: new Date(Date.now() - 30 * 24 * 60 * 60_000),
+      to: new Date(Date.now() + 90 * 24 * 60 * 60_000),
+    };
+  }
+  async function pullGoogleEvents(range = defaultGooglePullRange()) {
     if (!credentialConfigured("google_calendar_tokens")) return { events: [], error: null };
     const config = googleConfig();
     if (!config.configured) return { events: [], error: `Google client ID/secret not configured: ${config.missing.join(", ")}` };
     try {
-      const response = await googleApi(`/calendars/${encodeURIComponent(config.calendarId)}/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}&timeMax=${encodeURIComponent(new Date(Date.now() + 7 * 24 * 60 * 60_000).toISOString())}`);
+      const response = await googleApi(`/calendars/${encodeURIComponent(config.calendarId)}/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(range.from.toISOString())}&timeMax=${encodeURIComponent(range.to.toISOString())}`);
       if (!response.ok) throw new Error(`Google Calendar pull returned HTTP ${response.status}`);
       const result = await response.json() as any;
-      return { events: (Array.isArray(result.items) ? result.items : []).map((event: any) => ({ id: event.id, title: event.summary || "Untitled event", start_at: event.start?.dateTime || event.start?.date || null, end_at: event.end?.dateTime || event.end?.date || null, all_day: !!event.start?.date })), error: null };
+      const sourceEvents = Array.isArray(result.items) ? result.items : [];
+      // Existing connections created before account_email was stored may not have an ID
+      // token. A self-owned event provides the same account identity without any new scope.
+      const ownerEmail = sourceEvents.map((event: any) => [event.organizer, event.creator])
+        .flat().find((person: any) => person?.self === true && typeof person.email === "string")?.email;
+      if (ownerEmail) {
+        const tokens = readCredential<GoogleTokens>("google_calendar_tokens");
+        if (tokens && !tokens.account_email) storeCredential("google_calendar_tokens", { ...tokens, account_email: ownerEmail });
+      }
+      const mappings = db.prepare("SELECT entity_type,entity_id,google_event_id FROM google_event_mappings").all() as any[];
+      const mappedByGoogleId = new Map(mappings.map((mapping) => [mapping.google_event_id, mapping]));
+      return { events: sourceEvents.map((event: any) => {
+        const mapping = mappedByGoogleId.get(event.id) as any;
+        return {
+          id: `google:${event.id}`,
+          google_event_id: event.id,
+          title: event.summary || "Untitled event",
+          description: event.description || "",
+          start_at: event.start?.dateTime || event.start?.date || null,
+          end_at: event.end?.dateTime || event.end?.date || null,
+          all_day: !!event.start?.date,
+          source: "google" as const,
+          mapped_entity_type: mapping?.entity_type || null,
+          mapped_entity_id: mapping?.entity_id || null,
+        };
+      }), error: null };
     } catch (error) { const message = error instanceof Error ? error.message : "Google Calendar pull failed"; saveGoogleStatus(message); return { events: [], error: message }; }
   }
   function queueGoogleSync() {
@@ -1313,7 +1375,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     return reply.code(201).send({ imageUrl: `/api/v1/camera/frame/${frameId}` });
   });
   app.get("/api/v1/camera/status", { preHandler: auth }, async () => cameraStatus());
-  app.get("/api/v1/google/status", async () => googleStatus());
+  app.get("/api/v1/google/status", async () => await googleStatus());
   app.get("/api/v1/google/authorize", { preHandler: auth }, async (req: any, reply) => {
     const config = googleConfig();
     if (!config.configured) return reply.code(409).send({ error: `Google client ID/secret not configured: ${config.missing.join(", ")}`, missing: config.missing });
@@ -1333,7 +1395,8 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     try {
       const result = await googleTokenRequest({ grant_type: "authorization_code", code: query.code, redirect_uri: googleRedirectUri });
       if (!result.access_token || !result.refresh_token) throw new Error("Google did not return a refresh token; reconnect and approve consent");
-      const tokens: GoogleTokens = { access_token: String(result.access_token), refresh_token: String(result.refresh_token), expiry: new Date(Date.now() + Math.max(1, Number(result.expires_in || 3600)) * 1000).toISOString(), scope: result.scope ? String(result.scope) : undefined, account_email: result.account_email ? String(result.account_email) : null };
+      const idToken = result.id_token ? String(result.id_token) : undefined;
+      const tokens: GoogleTokens = { access_token: String(result.access_token), refresh_token: String(result.refresh_token), expiry: new Date(Date.now() + Math.max(1, Number(result.expires_in || 3600)) * 1000).toISOString(), scope: result.scope ? String(result.scope) : undefined, id_token: idToken, account_email: await googleAccountEmail(String(result.access_token), idToken) };
       storeCredential("google_calendar_tokens", tokens);
       saveGoogleStatus(null, null);
       audit("connect", "google_calendar", undefined);
@@ -1365,7 +1428,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
   app.get("/api/v1/dashboard", { preHandler: auth }, async () => {
     const general = setting("general", { appName: "Cam Board", timezone: "Asia/Kolkata", theme: "system", defaultEventDuration: 30 });
     const today = dayBounds(general.timezone || "Asia/Kolkata");
-    const googleSchedule = await pullGoogleEvents();
+    const googleSchedule = await pullGoogleEvents({ from: new Date(), to: new Date(Date.now() + 7 * 24 * 60 * 60_000) });
     return {
     counts: {
       pending: (
@@ -1407,9 +1470,32 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     googleSchedule,
   };
   });
-  app.get("/api/v1/calendar/events", { preHandler: auth }, async () => ({
-    events: (db.prepare("SELECT * FROM calendar_events").all() as any[]).map((event) => ({ ...event, inferred: !!event.temporal_inferred })),
-  }));
+  app.get("/api/v1/calendar/events", { preHandler: auth }, async (req: any, reply) => {
+    const parseBound = (value: unknown, name: string, end = false) => {
+      if (value === undefined) return null;
+      if (typeof value !== "string" || !value) throw new Error(`${name} must be an ISO date or datetime`);
+      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+      const parsed = new Date(dateOnly ? `${value}T00:00:00.000Z` : value);
+      if (!Number.isFinite(parsed.getTime())) throw new Error(`${name} must be an ISO date or datetime`);
+      if (dateOnly && end) parsed.setUTCDate(parsed.getUTCDate() + 1); // date-only "to" is inclusive
+      return parsed;
+    };
+    let from: Date | null;
+    let to: Date | null;
+    try { from = parseBound(req.query?.from, "from"); to = parseBound(req.query?.to, "to", true); }
+    catch (error) { return reply.code(400).send({ error: error instanceof Error ? error.message : "invalid date range" }); }
+    const defaults = defaultGooglePullRange();
+    const range = { from: from || defaults.from, to: to || defaults.to };
+    if (range.from >= range.to) return reply.code(400).send({ error: "from must be before to" });
+    const google = await pullGoogleEvents(range);
+    const googleEventIds = new Set(google.events.map((event: any) => event.google_event_id));
+    const mappedLocalIds = new Set((db.prepare("SELECT entity_id,google_event_id FROM google_event_mappings WHERE entity_type='calendar_event'").all() as any[])
+      .filter((mapping) => googleEventIds.has(mapping.google_event_id)).map((mapping) => mapping.entity_id));
+    const localEvents = (db.prepare("SELECT * FROM calendar_events WHERE start_at<? AND end_at>=?").all(range.to.toISOString(), range.from.toISOString()) as any[])
+      .filter((event) => !mappedLocalIds.has(event.id))
+      .map((event) => ({ ...event, inferred: !!event.temporal_inferred, source: "local" as const }));
+    return { events: [...localEvents, ...google.events], error: google.error };
+  });
   app.post(
     "/api/v1/calendar/events",
     { preHandler: [auth, csrf] },
@@ -1559,7 +1645,7 @@ item_type MUST be exactly one of: task, calendar_event, reminder, note, unknown.
     const storage = setting("storage", { scanRetentionDays: 90, auditRetentionDays: 365 });
     const reconciliation = setting("reconciliation", { autoReopenFromWhiteboard: false });
     const google = setting("google_calendar", { clientId: "", calendarId: "primary" });
-    const googleConnection = googleStatus();
+    const googleConnection = await googleStatus();
     const camera = await cameraStatus();
     const calibration = db.prepare("SELECT quad,settings,updated_at FROM camera_calibration ORDER BY updated_at DESC LIMIT 1").get() as any;
     const automation = db.prepare("SELECT * FROM automation_schedule WHERE id='default'").get() as any;
