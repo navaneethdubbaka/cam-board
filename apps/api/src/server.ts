@@ -306,10 +306,31 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
     if (response.status === 401 && !retried) return googleApi(pathname, init, true);
     return response;
   }
-  function googleDate(instant: string, timezone: string) {
+  function zonedParts(instant: string, timezone: string) {
     const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(instant));
     const pick = (type: string) => parts.find((part) => part.type === type)?.value || "00";
-    return `${pick("year")}-${pick("month")}-${pick("day")}`;
+    return { year: pick("year"), month: pick("month"), day: pick("day") };
+  }
+  /**
+   * Preserve an instant while expressing it in the configured IANA zone.  Google
+   * dates (as opposed to dateTimes) deliberately never pass through here: they
+   * are calendar dates, not UTC midnights, and converting one would move it.
+   */
+  function googleDate(instant: string, timezone: string) {
+    const { year, month, day } = zonedParts(instant, timezone);
+    return `${year}-${month}-${day}`;
+  }
+  function zonedDateTime(instant: string, timezone: string) {
+    const date = new Date(instant);
+    if (!Number.isFinite(date.getTime())) return instant;
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(date);
+    const pick = (type: string) => parts.find((part) => part.type === type)?.value || "00";
+    const year = pick("year"), month = pick("month"), day = pick("day"), hour = pick("hour"), minute = pick("minute"), second = pick("second");
+    const localAsUtc = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+    const offsetMinutes = Math.round((localAsUtc - date.getTime()) / 60_000);
+    const sign = offsetMinutes >= 0 ? "+" : "-";
+    const offset = Math.abs(offsetMinutes);
+    return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${String(Math.floor(offset / 60)).padStart(2, "0")}:${String(offset % 60).padStart(2, "0")}`;
   }
   function nextGoogleDate(date: string) { const d = new Date(`${date}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10); }
   function googleEventPayload(entityType: "task" | "calendar_event", row: any) {
@@ -321,7 +342,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
     const endAt = entityType === "calendar_event" ? row.end_at : new Date(Date.parse(startAt) + Number(general.defaultEventDuration || 30) * 60_000).toISOString();
     const description = [row.description || "", entityType === "task" ? `Cam Board task status: ${row.completed ? "completed" : "open"}` : ""].filter(Boolean).join("\n\n");
     const event: any = { summary: row.title, description };
-    if (timed) { event.start = { dateTime: startAt, timeZone: timezone }; event.end = { dateTime: endAt, timeZone: timezone }; }
+    if (timed) { event.start = { dateTime: zonedDateTime(startAt, timezone), timeZone: timezone }; event.end = { dateTime: zonedDateTime(endAt, timezone), timeZone: timezone }; }
     else { const start = googleDate(startAt, timezone); event.start = { date: start }; event.end = { date: entityType === "calendar_event" ? googleDate(endAt, timezone) : nextGoogleDate(start) }; }
     return event;
   }
@@ -386,6 +407,7 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
         const tokens = readCredential<GoogleTokens>("google_calendar_tokens");
         if (tokens && !tokens.account_email) storeCredential("google_calendar_tokens", { ...tokens, account_email: ownerEmail });
       }
+      const timezone = setting<any>("general", { timezone: "Asia/Kolkata" }).timezone || "Asia/Kolkata";
       const mappings = db.prepare("SELECT entity_type,entity_id,google_event_id FROM google_event_mappings").all() as any[];
       const mappedByGoogleId = new Map(mappings.map((mapping) => [mapping.google_event_id, mapping]));
       return { events: sourceEvents.map((event: any) => {
@@ -395,8 +417,10 @@ export function createApp(opts: { db?: any; adapter?: CameraAdapter; reconnectOn
           google_event_id: event.id,
           title: event.summary || "Untitled event",
           description: event.description || "",
-          start_at: event.start?.dateTime || event.start?.date || null,
-          end_at: event.end?.dateTime || event.end?.date || null,
+          // Timed events are expressed in the configured zone at the API
+          // boundary. Date-only all-day events stay literal calendar dates.
+          start_at: event.start?.dateTime ? zonedDateTime(event.start.dateTime, timezone) : event.start?.date || null,
+          end_at: event.end?.dateTime ? zonedDateTime(event.end.dateTime, timezone) : event.end?.date || null,
           all_day: !!event.start?.date,
           source: "google" as const,
           mapped_entity_type: mapping?.entity_type || null,

@@ -51,14 +51,15 @@ describe("Google Calendar OAuth and sync", () => {
 
   it("creates then updates one mapped Google event instead of duplicating it", async () => {
     process.env.CAM_BOARD_ENCRYPTION_KEY = key; process.env.GOOGLE_CLIENT_ID = "id"; process.env.GOOGLE_CLIENT_SECRET = "secret";
-    const requests: { url: string; method: string }[] = [];
-    const { app, db, headers } = setup((async (url: string, init?: RequestInit) => { requests.push({ url, method: init?.method || "GET" }); return init?.method === "POST" ? response({ id: "google-event-1" }) : response({}); }) as typeof fetch);
+    const requests: { url: string; method: string; body?: string }[] = [];
+    const { app, db, headers } = setup((async (url: string, init?: RequestInit) => { requests.push({ url, method: init?.method || "GET", body: typeof init?.body === "string" ? init.body : undefined }); return init?.method === "POST" ? response({ id: "google-event-1" }) : response({}); }) as typeof fetch);
     encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
-    const at = stamp(); db.prepare("INSERT INTO tasks (id,title,description,source,priority,completed,due_at,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run("task", "First title", "", "manual", "normal", 0, "2030-01-02T10:00:00.000Z", "[]", "[]", 1, at, at);
+    const at = stamp(); db.prepare("INSERT INTO tasks (id,title,description,source,priority,completed,due_at,scheduled_at,tags,subtasks,manual_edited,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run("task", "First title", "", "manual", "normal", 0, "2030-01-02T10:00:00.000Z", "2030-01-02T10:00:00.000Z", "[]", "[]", 1, at, at);
     expect((await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).statusCode).toBe(200);
     db.prepare("UPDATE tasks SET title=?,updated_at=? WHERE id='task'").run("Changed title", stamp());
     expect((await app.inject({ method: "POST", url: "/api/v1/google/sync", headers })).statusCode).toBe(200);
     expect(requests.filter((request) => request.method === "POST")).toHaveLength(1); expect(requests.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    expect(JSON.parse(requests.find((request) => request.method === "POST")!.body!).start.dateTime).toBe("2030-01-02T15:30:00+05:30");
     const mapping = db.prepare("SELECT google_event_id FROM google_event_mappings WHERE entity_type='task' AND entity_id='task'").get() as any;
     expect(mapping.google_event_id).toBe("google-event-1"); expect((db.prepare("SELECT count(*) AS count FROM google_event_mappings").get() as any).count).toBe(1);
   });
@@ -71,7 +72,7 @@ describe("Google Calendar OAuth and sync", () => {
       return response({ items: [
         { id: "google-local", summary: "Cam Board event", organizer: { self: true, email: "owner@example.invalid" }, start: { dateTime: "2026-12-20T04:00:00Z" }, end: { dateTime: "2026-12-20T04:30:00Z" } },
         { id: "verify", summary: "Verify google event", start: { date: "2026-12-20" }, end: { date: "2026-12-21" } },
-        { id: "bus", summary: "Bus to Visakhapatnam", start: { date: "2026-12-27" }, end: { date: "2026-12-28" } },
+        { id: "bus", summary: "Bus to Visakhapatnam", start: { dateTime: "2026-12-27T14:45:00Z" }, end: { dateTime: "2026-12-27T15:15:00Z" } },
       ] });
     }) as typeof fetch);
     encrypted(db, "google_calendar_tokens", { access_token: "valid", refresh_token: "refresh", expiry: new Date(Date.now() + 3600_000).toISOString() });
@@ -88,6 +89,9 @@ describe("Google Calendar OAuth and sync", () => {
       "google:Bus to Visakhapatnam", "google:Cam Board event", "google:Verify google event", "local:Local only",
     ]);
     expect(result.events.find((event: any) => event.title === "Verify google event").all_day).toBe(true);
+    expect(result.events.find((event: any) => event.title === "Verify google event").start_at).toBe("2026-12-20");
+    expect(result.events.find((event: any) => event.title === "Cam Board event").start_at).toBe("2026-12-20T09:30:00+05:30");
+    expect(result.events.find((event: any) => event.title === "Bus to Visakhapatnam").start_at).toBe("2026-12-27T20:15:00+05:30");
     const status = await app.inject({ method: "GET", url: "/api/v1/google/status" }).then((reply) => reply.json());
     expect(status.account).toBe("owner@example.invalid");
   });
